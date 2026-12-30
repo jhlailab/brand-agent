@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from .config import base_url, public_config, setting
+from .config import base_url, model_temperature, public_config, setting
 
 
 _clients = WeakKeyDictionary()
@@ -46,9 +46,11 @@ async def stream(messages, tools):
         tools=tools,
         stream=True,
         stream_options={"include_usage": True},
-        temperature=0.15,
         max_tokens=3000,
     )
+    temperature = model_temperature(config["model"])
+    if temperature is not None:
+        body["temperature"] = temperature
     # With no usable initial evidence the caller offers just the question tool.
     if len(tools) == 1 and tools[0]["function"]["name"] == "ask_merchant":
         body["tool_choice"] = "required"
@@ -88,8 +90,11 @@ async def stream(messages, tools):
             choice = data["choices"][0]
             finish = choice.get("finish_reason") or finish
             delta = choice.get("delta") or {}
-            for part in delta.get("tool_calls") or []:
-                i = part["index"]
+            fragments = delta.get("tool_calls") or []
+            if not fragments and isinstance(delta.get("function_call"), dict):
+                fragments = [{"index": 0, "function": delta["function_call"]}]
+            for part in fragments:
+                i = part.get("index", 0)
                 call = calls.setdefault(
                     i, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
                 )
@@ -97,12 +102,23 @@ async def stream(messages, tools):
                     call["id"] = part["id"]
                 for key in ("name", "arguments"):
                     call["function"][key] += (part.get("function") or {}).get(key) or ""
-            if chunk := delta.get("content"):
+            chunk = delta.get("content")
+            if isinstance(chunk, list):
+                chunk = "".join(
+                    piece["text"]
+                    for piece in chunk
+                    if isinstance(piece, dict)
+                    and piece.get("type") in ("text", "output_text")
+                    and isinstance(piece.get("text"), str)
+                )
+            if isinstance(chunk, str) and chunk:
                 content += chunk
                 if not calls:
                     yield "text", chunk
     if finish is None and content.strip() and not calls and done:
         finish = "stop"
+    if finish == "function_call" and calls:
+        finish = "tool_calls"
     if finish not in ("stop", "tool_calls"):
         raise ModelError(
             f"响应未完成，结束标记 {finish or 'missing'}，工具数 {len(calls)}，正文长度 {len(content)}"

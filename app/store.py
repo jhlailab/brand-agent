@@ -27,7 +27,70 @@ def message(role, text, options=None):
     return dict(id=uid(), role=role, text=text, at=now(), options=options or [])
 
 
+def _internal_payload(obj):
+    if isinstance(obj, list):
+        return bool(obj) and all(_internal_payload(v) for v in obj)
+    if not isinstance(obj, dict):
+        return False
+    if set(obj) == {"id"}:
+        return isinstance(obj["id"], str) and bool(
+            re.fullmatch(r"[a-fA-F0-9]{16,64}|(?:call_|fact_)[\w-]+", obj["id"])
+        )
+    return bool(
+        {"tool_calls", "tool_call_id", "expected_revision", "function_call"} & obj.keys()
+        or ("function" in obj and isinstance(obj["function"], dict) and "arguments" in obj["function"])
+        or ("arguments" in obj and "name" in obj)
+        or ("op" in obj and "id" in obj)
+        or (
+            "operations" in obj
+            and isinstance(obj["operations"], list)
+            and any(isinstance(v, dict) and "op" in v for v in obj["operations"])
+        )
+    )
+
+
+def _clean_block(match):
+    try:
+        if _internal_payload(json.loads(match.group(1))):
+            return ""
+    except ValueError:
+        pass
+    return match.group(0)
+
+
+def public_content(text):
+    """Only remove standalone protocol fragments. Keep inline examples in merchant prose."""
+    decoder = json.JSONDecoder()
+    # Restrict inspection to whole blocks and trailing protocol objects. Inline API
+    # examples remain part of the explanation; JSON keys alone are not keywords.
+    text = re.sub(r"(?ms)^`{3}(?:json)?[ \t]*\n(.*?)^`{3}[ \t]*$", _clean_block, text)
+    chunks = []
+    cursor = 0
+    for start in re.finditer(r"[\[{]", text):
+        i = start.start()
+        if i < cursor:
+            continue
+        try:
+            obj, end = decoder.raw_decode(text, i)
+        except ValueError:
+            continue
+        before = text[cursor:i]
+        after = text[end:]
+        standalone = not before.rsplit("\n", 1)[-1].strip() and not after.split("\n", 1)[0].strip()
+        tail = not after.strip() and (
+            not before or before.rstrip().endswith(("。", "！", "？", ".", "!", "?"))
+        )
+        if (standalone or tail) and _internal_payload(obj):
+            chunks.append(before)
+            cursor = end
+    chunks.append(text[cursor:])
+    return "".join(chunks).strip()
+
+
 def merchant_text(text):
+    text = public_content(text)
+    if not text:
+        return ""
     if re.search(
         r"这次回答还没有写进档案|有些内容和原话或现有资料对不上|有些内容和原话或已有资料对不上|这条信息还未通过核实|可以请我重新整理|暂时无法展示，可以请我",
         text,
@@ -35,7 +98,7 @@ def merchant_text(text):
         return "当时有些细节没能核实，原来的记录已保留。"
 
     text = re.sub(
-        r"(?m)^.*(?:额度|调用上限|模型调用|调用模型|还可调用|剩余.*次|还可使用.{0,8}次|必填.{0,6}项|工具调用失败|本轮剩余).*$",
+        r"(?m)^.*(?:助手额度|采集额度|本轮调用上限|本轮模型调用|调用模型还剩|还可调用工具|剩余检索.*次|还可使用.{0,8}次|必填.{0,6}项|工具调用失败|本轮剩余).*$",
         "",
         text,
     )
@@ -46,16 +109,30 @@ def merchant_text(text):
         text,
     )
     text = re.sub(
-        r"(?m)^.*(?:还剩.{0,12}次|上限已达|还能调用|剩余(?:网页|地图|模型)|调用次数|按量计费|必填项|请补充所属行业；|仍可手动编辑|这次回答还没有写进档案|本轮已达调用上限).*$",
+        r"(?m)^.*(?:还剩.{0,12}次|上限已达|还能调用|剩余(?:网页|地图|模型)|调用次数|助手按量计费|必填项|请补充所属行业；|仍可手动编辑|这次回答还没有写进档案|本轮已达调用上限).*$",
         "",
         text,
     )
     text = re.sub(
-        r"(?m)^[^\n]*(?:还可调用|调用模型|追加额度|按量计费|必填完成|已达调用上限|剩余网页|还可使用模型|还差.{0,5}项必填|模型.{0,10}次(?:、|，|。|$)|未写入的信息|还没有写进档案)[^\n]*$",
+        r"(?m)^[^\n]*(?:还可调用|调用模型|追加额度|助手按量计费|必填完成|已达调用上限|剩余网页|还可使用模型|还差.{0,5}项必填|模型.{0,10}次(?:、|，|。|$)|未写入的信息|还没有写进档案)[^\n]*$",
         "",
         text,
     )
     return text.strip() or "资料已保留，可以继续聊天。"
+
+
+def _assistant_text(m):
+    text = merchant_text(m["text"])
+    if m.get("mode") and sum(text.count(q) for q in "？?") > 1:
+        lines = text.splitlines()
+        # Old histories may contain a complete draft paragraph before the actual card.
+        if len(lines) > 1 and any(c in lines[-1] for c in "？?"):
+            text = (
+                "\n".join(line for line in lines[:-1] if not any(c in line for c in "？?"))
+                + "\n"
+                + lines[-1]
+            )
+    return text.strip()
 
 
 def view(state):
@@ -64,7 +141,7 @@ def view(state):
     return {
         **{k: state[k] for k in ("id", "updated_at", "searches", "usage")},
         "messages": [
-            {**m, "text": merchant_text(m["text"])} if m["role"] == "assistant" else m
+            {**m, "text": _assistant_text(m)} if m["role"] == "assistant" else m
             for m in state["messages"]
             if not m["text"].startswith("已同意追加额度")
         ],

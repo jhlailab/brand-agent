@@ -49,6 +49,7 @@ export interface Message {
   mode?: 'address' | 'single' | 'multi' | 'free'
   revision?: number
   review?: string[]
+  place_ids?: string[]
   source_ids?: string[]
   reviewed?: {scope?:string; value:string}[]
   selected?: string[]

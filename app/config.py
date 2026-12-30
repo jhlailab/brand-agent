@@ -1,3 +1,4 @@
+import math
 import os
 from pathlib import Path
 from urllib.parse import urlparse
@@ -14,6 +15,17 @@ def setting(key: str, default: str = "") -> str:
 
 def base_url() -> str:
     return setting("LLM_BASE_URL", "https://api.deepseek.com").rstrip("/")
+
+
+def model_temperature(model: str) -> float | None:
+    raw = setting(f"LLM_TEMPERATURE_{model}")
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and 0 <= value <= 2 else None
 
 
 def limit(key: str, default: int) -> int:

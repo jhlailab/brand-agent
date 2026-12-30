@@ -18,7 +18,7 @@ const checked = ref<string[]>([])
 
 const multi = computed(() => props.message.mode==='multi')
 const custom = ref('')
-const expanded = ref(props.message.mode==='free')
+const expanded = ref(false)
 const editing = ref<Fact>()
 const corrected = ref('')
 
@@ -36,7 +36,7 @@ function submit() {
 
 }
 const stale = computed(() => props.message.revision !== undefined && props.message.revision !== props.session.revision)
-const choices = computed(() => stale.value || props.message.source_ids?.length ? [] : props.message.options ?? [])
+const choices = computed(() => stale.value ? [] : props.message.options ?? [])
 
 // Review only IDs that the assistant actually displayed. A left-pane edit can retire a fact
 // without changing the last message, so derive the permitted set from the live session.
@@ -178,12 +178,13 @@ function choose(index: number) {
         </button>
       </div>
     </template>
-    <div v-if="choices.length || message.mode==='free'" class="controls">
-      <button v-if="message.mode!=='free'" class="quiet" data-testid="custom" :aria-expanded="expanded" @click="expanded=!expanded">自定义回答</button>
+    <div v-if="choices.length" class="controls">
+      <button v-if="!message.source_ids?.length" class="quiet" data-testid="custom" :aria-expanded="expanded" @click="expanded=!expanded">自定义回答</button>
       <textarea v-if="expanded" v-model="custom" rows="2" maxlength="6000" placeholder="在这里回答或补充…" />
       <button class="primary" data-testid="submit-choices" :disabled="!selection.length&&!custom.trim()" @click="submit">确认提交</button>
     </div>
-    <button v-if="choices.length || message.mode==='free' || message.source_ids" class="quiet" data-testid="skip" @click="emit('respond',{kind:'skip'},'跳过')">跳过</button>
+    <button v-if="message.source_ids?.length && !stale" class="quiet" @click="emit('respond',{kind:'none'},'都不是这家')">都不是这家</button>
+    <button v-if="choices.length || message.source_ids || message.mode==='free'" class="quiet" data-testid="skip" @click="emit('respond',{kind:'skip'},'跳过')">跳过</button>
     <button v-else-if="groups.length" class="quiet" @click="emit('respond',{kind:'later'},'稍后处理')">稍后处理</button>
   </div>
 </template>

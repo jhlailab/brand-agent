@@ -5,7 +5,7 @@ import re
 from . import profile
 
 from .search import _norm
-from .store import message
+from .store import message, merchant_text
 
 # These fields can safely use a plain clicked label as evidence. Richer answers go through the agent.
 DIRECT = {"industry", "main_products", "brand_features", "target_customers", "feature_details"}
@@ -152,6 +152,31 @@ def answer_field(question):
     return question.get("field")
 
 
+def correction_context(state, user):
+    """Resolve actual messages within this archive and revision, never trust tool-supplied context."""
+    turns = state["messages"]
+    if turns[-1]["id"] == user["id"]:
+        turns = turns[:-1]
+    result = dict(user)
+    if turns and turns[-1]["role"] == "assistant" and turns[-1]["id"] == user.get("reply_to"):
+        result["question"] = turns[-1]
+    else:
+        result.pop("question", None)
+    prior = []
+    for m in reversed(turns):
+        if (
+            m["role"] == "assistant"
+            and m.get("revision", state["profile"]["revision"]) != state["profile"]["revision"]
+        ):
+            break
+        if m["role"] == "user":
+            prior.append(m)
+            if len(prior) == 4:
+                break
+    result["_prior_users"] = prior
+    return result
+
+
 def respond(s, text, action):
     """Runs inside the same short transaction as appending the user message."""
     p = s["profile"]
@@ -165,7 +190,18 @@ def respond(s, text, action):
             if prev.get("mode") and not prev.get("superseded"):
                 free["question"] = {
                     k: prev[k]
-                    for k in ("id", "text", "field", "mode", "topic", "scope", "options")
+                    for k in (
+                        "id",
+                        "text",
+                        "field",
+                        "mode",
+                        "topic",
+                        "scope",
+                        "options",
+                        "revision",
+                        "goal",
+                        "edit_id",
+                    )
                     if k in prev
                 }
                 free["in_context_of"] = prev["text"]
@@ -188,6 +224,14 @@ def respond(s, text, action):
     changed = []
     if kind == "address":
         ids = action["fact_ids"]
+        if len(ids) > 1:
+            raise ValueError("请只确认一个地址")
+        valid = {v["id"] for v in current_places(s)}
+        if prev.get("mode") == "address" and (
+            prev.get("revision") != p["revision"]
+            or (ids and (ids[0] not in prev.get("place_ids", valid) or ids[0] not in valid))
+        ):
+            raise profile.ConflictError("门店候选已变化，请按最新结果核对")
         place = next(
             (
                 x
@@ -345,10 +389,41 @@ def respond(s, text, action):
         }
         if prev.get("mode") == "single" and len(indices) > 1:
             raise ValueError("这道问题只能选择一项")
-        if prev.get("source_ids"):
+        if (
+            clicked
+            and not text
+            and not prev.get("source_ids")
+            and prev.get("mode") == "single"
+            and (
+                prev.get("edit_id")
+                or prev.get("goal") == "name"
+                or prev.get("field") == "name"
+                or prev.get("topic") in ("公司名称", "品牌名称", "企业名称")
+            )
+        ):
+            targets = profile._confirmed(p, "name")
+            target = profile._fact(p, prev["edit_id"]) if prev.get("edit_id") else next(iter(targets), None)
+            user["question"].update(
+                id=prev["id"],
+                revision=prev.get("revision"),
+                goal=prev.get("goal"),
+                edit_id=prev.get("edit_id"),
+            )
+            user["reply_to"] = prev["id"]
+            if target and target["value"] != labels[0] and not FALLBACK.fullmatch(labels[0]):
+                op = dict(op="edit", id=target["id"], value=labels[0], quote=labels[0])
+                evidence = correction_context(s, user)
+                if profile._contextual_edit(p, target, op, evidence, labels[0]):
+                    try:
+                        changed = profile.apply(p, [op], p["revision"], message=evidence)
+                    except profile.ConflictError:
+                        raise
+                    except ValueError as exc:
+                        user["edit_issue"] = str(exc)
+        elif prev.get("source_ids"):
             source_id = prev["source_ids"][indices[0]]
             place = next((src for src in available_sources(s) if src["id"] == source_id), None)
-            if not place:
+            if not place or source_id not in {v["id"] for v in current_places(s)}:
                 raise profile.ConflictError("门店候选已失效")
             s["rejected_sources"] = list(
                 set(s.get("rejected_sources", [])) | (set(prev["source_ids"]) - {source_id})
@@ -373,6 +448,7 @@ def respond(s, text, action):
                             f["evidence"]["confirmation"] = dict(message_id=user["id"], via="store_choice")
         elif (
             answer_field(prev) in DIRECT
+            and not prev.get("edit_id")
             and prev.get("atomic", True)
             and (not prev.get("scope") or prev.get("scope") in prev["text"])
             and not text
@@ -411,7 +487,7 @@ def respond(s, text, action):
             for v in labels
             if not any(
                 f["value"] == v
-                and f["field"] == answer_field(prev)
+                and f["field"] == ("name" if "name" in changed else answer_field(prev))
                 and f["evidence"].get("message_id") == user["id"]
                 for f in p["facts"]
             )
@@ -452,6 +528,9 @@ def respond(s, text, action):
             else []
         )
     if user.get("question"):
+        for k in ("goal", "revision", "edit_id"):
+            if k in prev:
+                user["question"][k] = prev[k]
         user["question"]["id"] = prev["id"]
     user.update(action=kind, reply_to=prev["id"], applied=list(dict.fromkeys(changed)))
     return user, user["applied"]
@@ -464,17 +543,70 @@ def is_address(text):
     )
 
 
+def current_places(state):
+    latest = next((r for r in reversed(state["searches"]) if r["kind"] == "poi"), None)
+    if not latest or latest.get("status") != "success":
+        return []
+    excluded = set(state.get("rejected_sources", []))
+    return [
+        x
+        for x in latest["sources"]
+        if x.get("poi_id")
+        and x.get("address")
+        and x.get("title")
+        and x.get("id")
+        and x["id"] not in excluded
+        and x.get("kind") == "poi"
+        and merchant_text(x["address"]) == x["address"]
+        and merchant_text(x["title"]) == x["title"]
+    ]
+
+
+class InvalidCard(ValueError):
+    """The model may repair one unusable collection question in this turn."""
+
+
 def question(args, state):
+    try:
+        return _question(args, state)
+    except ValueError as exc:
+        raise InvalidCard(str(exc)) from exc
+
+
+def _question(args, state):
     """Validate a model-authored question. The labels are suggestions until selected."""
     text, mode = args.get("question"), args.get("mode")
     values = args.get("options", [])
+    if isinstance(text, str):
+        text = merchant_text(text).strip()
+        if not text or text == "资料已保留，可以继续聊天。":
+            raise ValueError("请重新提供面向商家的问题，不含内部参数")
+    if mode not in ("single", "multi"):
+        raise ValueError("仅支持 single 或 multi，请围绕本题生成两项以上具体答案")
     if (
-        not isinstance(text, str)
-        or not text.strip()
-        or len(text) > 400
-        or mode not in ("single", "multi", "free")
+        mode in ("single", "multi")
+        and args.get("field") == "company_address"
+        and isinstance(text, str)
+        and text.strip()
+        and len(text) <= 400
+        and text.count("？") + text.count("?") <= 1
     ):
+        places = current_places(state)
+        if places:
+            return dict(
+                text=text,
+                mode="address",
+                field="company_address",
+                options=[],
+                place_ids=[p["id"] for p in places],
+            )
+        raise ValueError(
+            "最新查询没有可用地址，请换成能点选的经营区域或经营方式问题，使用 context，不猜具体地址。"
+        )
+    if not isinstance(text, str) or not text.strip() or len(text) > 400:
         raise ValueError("请提出一个简短的具体问题并给出回答方式")
+    if text.count("？") + text.count("?") > 1:
+        raise ValueError("只提供一个简短的采集问题，不在问题后重复举例")
     if not isinstance(values, list):
         raise ValueError("选项须为短语数组")
     options = []
@@ -482,13 +614,18 @@ def question(args, state):
         if not isinstance(item, str):
             continue
         item = item.strip()
+        if merchant_text(item) != item or re.search(
+            r"自[己行]填|手动输入|直接输入|自行输入|自己写|自定义回答", item
+        ):
+            continue
         if re.fullmatch(
             r"不适用|不便透露|不方便透露|以上都不是|不想透露|以上都不符合|不清楚|不方便回答", item
         ):
             continue
         if (
             0 < len(item) <= 70
-            and item not in options
+            and profile._key(item)
+            and profile._key(item) not in {profile._key(v) for v in options}
             and not FALLBACK.fullmatch(item)
             and not re.fullmatch("不适用|不方便透露|以上都不是|不便透露|不方便透露.*|不方便说|不想说", item)
         ):
@@ -497,20 +634,21 @@ def question(args, state):
     if goal is not None and (not isinstance(goal, str) or goal not in profile.FIELDS):
         raise ValueError("请标明实际采集的主题")
     field = answer_field({"text": text, "field": args.get("field")})
-    if mode == "free" and field != "company_address" and args.get("exact_input") is not True:
-        raise ValueError(
-            "请从已知业务中找可判断的具体做法，调用 single 或 multi 给出选项。只有必须精确输入时才标 exact_input。"
+    if (
+        mode == "single"
+        and not args.get("edit_id")
+        and field
+        in (
+            "main_products",
+            "brand_features",
+            "target_customers",
+            "feature_details",
         )
-    if mode == "single" and field in (
-        "main_products",
-        "brand_features",
-        "target_customers",
-        "feature_details",
     ):
         if not re.search(r"唯一|只能|最常|最大|最多|最主要|首选|第一位|优先选|只能选一|占比最高", text):
             mode = "multi"
     topic_key = field if isinstance(field, str) and field in profile.FIELDS else None
-    if not isinstance(field, str) or field not in DIRECT or mode == "free":
+    if not isinstance(field, str) or field not in DIRECT:
         field = None
     if mode == "multi" and field == "industry":
         field = None
@@ -536,25 +674,37 @@ def question(args, state):
             for f in state["profile"]["facts"]
             if f["field"] == field and f["status"] == "confirmed" and (f["scope"] or "") == scope
         }
-        if field in profile.SINGLE and known:
+        if field in profile.SINGLE and known and not args.get("edit_id"):
             raise ValueError("该项已确认，请选其他具体问题")
-        options = [opt for opt in options if opt not in known]
+        if not args.get("edit_id"):
+            options = [opt for opt in options if opt not in known]
         if any(
             opt in ("对", "是", "是的", "否", "没有", "有", "不是", "正确", "不正确", "都可以", "都有")
             for opt in options
         ):
             field = None
-    if mode == "free":
-        options = []
-    if mode != "free" and len(options) < 2:
-        raise ValueError("请给出紧扣问题的非敏感、具体回答选项")
+    if len(options) < 2:
+        raise ValueError("同一主题需要至少两个不同的具体选项，请换个容易选择的角度")
+    edit_id = args.get("edit_id")
+    if edit_id:
+        fact = profile._fact(state["profile"], edit_id)
+        if fact["field"] != (topic_key or goal) or fact["status"] != "confirmed":
+            raise ValueError("请标明待改条目的真实主题")
+        field = None
+    for m in reversed(state["messages"]):
+        if m["role"] != "assistant" or not m.get("mode") or edit_id:
+            continue
+        prior = m["text"].splitlines()[-1].removesuffix("（单选）").removesuffix("（可多选）")
+        if m.get("topic") == text or prior == text or prior.endswith(text):
+            raise ValueError("此前已问过这个问题，利用已有回答，确有缺口再换一个新角度")
     meta = {k: str(args.get(k) or "")[:300] for k in ("topic", "purpose", "grounding", "reason", "scope")}
     meta["scope"] = scope[:300]
     meta["topic"] = meta["topic"] or text
     return dict(
         text=text.strip(),
         mode=mode,
-        options=options[:16] if mode != "free" else [],
+        options=options[:16],
+        edit_id=edit_id,
         field=field or topic_key,
         goal=topic_key or goal,
         atomic=bool(field),

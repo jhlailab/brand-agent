@@ -580,8 +580,22 @@ def _add(profile, op, message, sources, old=None):
         # 仅打开编辑框再保存，不应使与该产品、门店或品牌关联的其他资料失效。
         if not (field == "name" and old["status"] == "pending" and message and certain):
             return
+    if (
+        old
+        and field == "name"
+        and old["status"] == "confirmed"
+        and certain
+        and not op.get("switch_subject")
+    ):
+        # A spelling correction is not a switch of legal entity. Preserve confirmed
+        # records and transfer dependencies, retiring only stale name suggestions.
+        for other in list(_active(profile, "name")):
+            if other is not old:
+                _retire(profile, other)
+        _adopt_name(profile, old, _make_fact(field, value, None, source, evidence, True))
+        return
     initial = _initial_alias(profile, value) if field == "name" else None
-    if initial:
+    if initial and not op.get("switch_subject"):
         proposals = [f for f in _active(profile, "name") if f is not initial]
         if source in EXTERNAL:
             if proposals:
@@ -690,6 +704,85 @@ def _check_batch(profile, operations):
             raise ValueError("存在同字段的多个候选，请先单项消歧")
 
 
+def _contextual_edit(p, fact, op, message, quote):
+    """Match the current literal answer to a server-stored correction, never a tool-supplied question."""
+    value = op.get("value")
+    if (
+        op.get("source", "user") != "user"
+        or not isinstance(value, str)
+        or not value.strip()
+        or value not in quote
+        or fact["status"] != "confirmed"
+        or op.get("field", fact["field"]) != fact["field"]
+        or op.get("scope", fact.get("scope")) != fact.get("scope")
+    ):
+        return False
+    field = fact["field"]
+    target = fact["value"]
+    label = FIELDS[field][0]
+
+    def points_to(text):
+        return target in text or (
+            (field in SINGLE or (len(_confirmed(p, field)) == 1 and not fact.get("scope")))
+            and (label in text or (field == "name" and re.search(r"公司名|品牌名|全称|企业名|店名", text)))
+        )
+
+    def intent(turn):
+        text = turn["text"]
+        return (
+            points_to(text)
+            and _CORRECTION.search(text)
+            and not re.search(r"不(?:要|用|能|必)?(?:再)?(?:删|改|撤)|别删|别改|作废|撤回|算了|[?？]", text)
+        )
+
+    if (
+        intent(message)
+        and value in message["text"]
+        and not _DENIAL.search(_clause(message["text"], value).replace(target, ""))
+    ):
+        return True
+    prev = message.get("question") or {}
+    if not prev or prev.get("revision") != p["revision"] or prev.get("id") != message.get("reply_to"):
+        return False
+    selected = message.get("selected", [])
+    picked = selected == [value] and value in prev.get("options", []) and not message.get("supplement")
+    if not picked and (selected or message["text"].strip() != value or _DENIAL.search(value)):
+        return False
+    if not (
+        points_to(prev["text"])
+        or points_to(prev.get("topic", ""))
+        or (
+            (field in SINGLE or prev.get("edit_id") == fact["id"])
+            and (prev.get("goal") or prev.get("field")) == field
+        )
+    ):
+        return False
+    if prev.get("edit_id") and prev["edit_id"] != fact["id"]:
+        return False
+    if prev.get("scope") and prev["scope"] != fact.get("scope"):
+        return False
+    # The current choice confirms a replacement only after a real request targeting this fact.
+    for turn in message.get("_prior_users", []):
+        if turn.get("action") in ("manual", "skip", "private", "na") or re.search(
+            r"别改|不要改|不用改|不改了|撤回|算了|取消|保持原样|作废", turn["text"]
+        ):
+            break
+        if turn.get("question") and (turn["question"].get("goal") or turn["question"].get("field")) not in (
+            field,
+            None,
+            "context",
+        ):
+            break
+        if _CORRECTION.search(turn["text"]):
+            if not intent(turn) or op.get("intent_id", turn["id"]) != turn["id"]:
+                return False
+            # A bare prior denial is ambiguous if the new literal was explicitly rejected.
+            if value in turn["text"] and _DENIAL.search(_clause(turn["text"], value)):
+                return False
+            return True
+    return False
+
+
 def _execute(profile, op, message, sources):
     action = op.get("op")
     if action == "add":
@@ -715,8 +808,46 @@ def _execute(profile, op, message, sources):
         raise ValueError("不支持的资料操作")
     if action == "reject" and fact["status"] != "pending":
         raise ValueError("仅可拒绝候选，已确认条目请明确删除")
+    if op.get("switch_subject"):
+        declaration = message["text"] if message else ""
+        if (
+            action != "edit"
+            or fact["field"] != "name"
+            or not re.search(
+                r"(?:更换|切换|换成|换个|改为|另一个|另一家|换一家).{0,6}(?:品牌|主体|企业|公司|商家|店铺)",
+                declaration,
+            )
+            or re.search(r"别换|不换|不要换|不更换|不切换|只是改名|不是换|[?？]", declaration)
+        ):
+            raise ValueError("只有商家明确要求切换经营主体时才允许撤销原主体来源")
     if message is not None:
         quote = _quote(op, message)
+        if (
+            action == "edit"
+            and message.get("question")
+            and message["question"].get("edit_id")
+            and message["question"]["edit_id"] != fact["id"]
+        ):
+            raise ValueError("核对卡指向另一条原记录，请读取最新档案")
+        if (
+            action == "edit"
+            and message.get("selected")
+            and (message.get("supplement") or len(message["selected"]) != 1)
+        ):
+            raise ValueError("选择与补充需先合并核对，不能用其中一项直接覆盖原记录")
+        if (
+            action == "edit"
+            and fact["field"] == "name"
+            and (
+                not isinstance(op.get("value"), str)
+                or op.get("value") not in quote
+                or not re.search(re.escape(op["value"]) + r"(?![\w·-])", message["text"])
+                or (message.get("selected") and message["selected"] != [op["value"]])
+            )
+        ):
+            raise ValueError("请逐字沿用商家本次选定或明确输入的完整名称，不要自动调整后缀")
+        if action == "edit" and _contextual_edit(profile, fact, op, message, quote):
+            return _add(profile, op, message, sources, old=fact)
         if (
             action == "edit"
             and fact["field"] == "name"

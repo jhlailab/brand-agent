@@ -10,7 +10,7 @@ import httpx
 from . import answers, interactions, model, profile, prompt, search
 from .config import limits, public_config
 from .runs import record
-from .store import encode, message, view, merchant_text, uid
+from .store import encode, message, view, merchant_text, public_content, uid
 
 CLAIM = re.compile(
     r"已(?:经)?(?:帮你|为你|替你|将.{0,18})?(?:记好|登记|记下|记录|记入|存入|写入|填好|填入|添加|录入|补上|补充|更新|修改|改成|删除|移除|删掉|确认了)|(?:记录|改好|记下|记好|写入|补上|补充|删掉|移除|更新|修改|删除|加上)了"
@@ -20,7 +20,7 @@ CLAIM = re.compile(
 def safe_prefix(raw):
     """Emit verified clauses and the safe prefix of the current unfinished clause."""
     block = re.search(
-        r"<|[{}\x60]|ask_merchant|apply_profile_patch|web_search|tool_calls|额度|模型调用|工具调用|必填|调用次数",
+        r"<|[{}\x60\[]|ask_merchant|apply_profile_patch|web_search|tool_calls|额度|模型调用|工具调用|必填|调用次数",
         raw,
     )
     if block:
@@ -147,7 +147,11 @@ def patch(db, sid, args, user, seen):
                         p,
                         [o for o, _, _ in batch],
                         p["revision"],
-                        message=batch[0][1],
+                        message=(
+                            interactions.correction_context(s, batch[0][1])
+                            if any(o.get("op") == "edit" for o, _, _ in batch)
+                            else batch[0][1]
+                        ),
                         sources=sources,
                     )
                 )
@@ -220,13 +224,22 @@ def patch(db, sid, args, user, seen):
     return s, list(dict.fromkeys(changed)), [r for r in outcomes if not r["saved"]], outcomes
 
 
-def same_question(intro, question):
-    """Suppress a duplicated card heading, while keeping explanations and factual context."""
-
-    def key(v):
-        return re.sub(r"[，。！？、\s?！：:]", "", v)
-
-    return key(question) in key(intro) or key(intro) in key(question)
+def card_text(body, question, initial=False):
+    """The card owns the question. Keep only a declarative acknowledgement."""
+    intro = public_content(body or "").strip()
+    if not intro or unverified(intro, initial) or "<" in intro or "tool_calls" in intro:
+        return question
+    # Split by sentence boundary, not by whether two paraphrases share words.
+    statements = []
+    for part in re.split(r"(?<=[。！？!?])|\n", intro):
+        if "?" in part or "？" in part:
+            break
+        if part.strip().endswith(("。", "！", "!")):
+            statements.append(part.strip())
+    intro = "".join(statements)
+    if not intro or intro in question:
+        return question
+    return intro + "\n" + question
 
 
 def clarification(reasons, user, state):
@@ -262,7 +275,13 @@ async def lookup(db, sid, kind, query, city="", *, initial=False, site=None):
             raise ValueError("请使用商家提过的网站名")
         brand = site
         query = query or site + " 官网"
-    if not brand or not isinstance(query, str) or brand.casefold() not in query.casefold():
+    manual = (
+        kind == "poi"
+        and not initial
+        and isinstance(query, str)
+        and any(m["role"] == "user" and query.strip() in m["text"] for m in s["messages"][-2:])
+    )
+    if not brand or not isinstance(query, str) or (not manual and brand.casefold() not in query.casefold()):
         raise ValueError("检索须包含当前完整品牌名称")
     if not isinstance(city, str) or len(city) > 30:
         raise ValueError("请提供简短城市名")
@@ -271,6 +290,7 @@ async def lookup(db, sid, kind, query, city="", *, initial=False, site=None):
             (r["kind"], r["query"], r.get("city") or "") == (kind, query.strip(), city.strip())
             for r in s["searches"]
             if r["status"] in ("success", "empty")
+            and (kind != "poi" or r.get("turn_id") == s["messages"][-1]["id"])
         ):
             raise ValueError("本次检索已有结果，请直接利用，不再重复调用")
     t = monotonic()
@@ -291,7 +311,7 @@ async def lookup(db, sid, kind, query, city="", *, initial=False, site=None):
                     message="本次未能取得公开信息，可以继续聊。",
                 )
         else:
-            result = await search.search(kind, query, city, brand=brand)
+            result = await search.search(kind, query, city, brand=brand, manual=manual)
     else:
         result = dict(
             kind=kind,
@@ -302,6 +322,7 @@ async def lookup(db, sid, kind, query, city="", *, initial=False, site=None):
             sources=[],
             message=("高德" if kind == "poi" else "网页") + "暂时无法查询，请稍后再试。",
         )
+    result["turn_id"] = s["messages"][-1]["id"]
     result["seconds"] = round(monotonic() - t, 3)
     if initial:
         record("tool", result["seconds"])
@@ -362,7 +383,8 @@ def _finish(db, sid, reply):
                 ):
                     active.pop(mid)
             active[answer["id"]] = {
-                k: answer.get(k) for k in ("id", "field", "goal", "topic", "text", "scope", "revision")
+                k: answer.get(k)
+                for k in ("id", "field", "goal", "topic", "text", "scope", "revision", "edit_id")
             }
         answers.finish(s, answer)
         s["messages"].append(answer)
@@ -416,6 +438,8 @@ async def run(db, sid, user, initial):
 
         rejected = []
         attempted = {}
+        repair = False
+        repaired = False
         card = None
         for step in range(ceiling):
             left = ceiling - step
@@ -453,6 +477,16 @@ async def run(db, sid, user, initial):
                 gap = prompt.coverage(state)
                 if any(gap["goals"][k] != "skip" for k in gap["remaining"]):
                     active_tools = [prompt.ASK]
+            if repair:
+                messages.append(
+                    dict(
+                        role="system",
+                        content="仅修正上次拟问的问题。保留主题，展示至少两个有依据、可以实际选择的答案。不要重复写入或检索。",
+                    )
+                )
+                active_tools = [prompt.ASK]
+                repair = False
+                repaired = True
             if left == 1:
                 messages.append(
                     {
@@ -531,10 +565,58 @@ async def run(db, sid, user, initial):
                 text = re.sub(
                     r"<(?:think|analysis)>.*?(?:</(?:think|analysis)>|$)", "", text, flags=re.S
                 ).strip()
-                if re.match(r"^(?:```json)?\s*\{", text) and re.search(
-                    r'"(?:tool_calls|function|arguments|operations|expected_revision)"', text
-                ):
+                text = public_content(text).strip()
+                if not text:
                     text = "刚才没能生成完整答复，输入已保留。可以继续聊。"
+                    ui = {"interrupted": True}
+                # Plain answers are valid in chat. A collection request without a card gets
+                # at most one chance to return actionable choices, never an open text form.
+                active = not s.get("stopped") and not s.get("collection_complete")
+                merchant_asks = any(c in user["text"] for c in "？?")
+                collecting = (
+                    initial
+                    or user.get("action") in ("select", "skip", "confirm", "address", "custom")
+                    or ((state.get("open_questions") or user.get("question")) and not merchant_asks)
+                    or changed_any
+                )
+                plain_request = (
+                    (collecting and any(c in text for c in "？?"))
+                    or (
+                        not merchant_asks
+                        and text.rstrip().endswith(("？", "?"))
+                        and any(label in text for label, _ in profile.FIELDS.values())
+                    )
+                    or (
+                        collecting
+                        and any(
+                            v in text
+                            for v in (
+                                "请填写",
+                                "请提供",
+                                "请补充",
+                                "请直接输入",
+                                "请告诉我",
+                                "您直接打",
+                                "直接填入",
+                            )
+                        )
+                    )
+                )
+                if active and not ui.get("interrupted") and plain_request:
+                    if not repaired and left > 1:
+                        if sent:
+                            yield "assistant.reset", {}
+                            sent = ""
+                        messages.append(
+                            {
+                                "role": "system",
+                                "content": "刚才的采集问题没有卡片。按原主题用 ask_merchant 给商家具体可选答案。原草稿："
+                                + text[:400],
+                            }
+                        )
+                        repair = True
+                        continue
+                    text = "这次没能生成合适的候选，刚才的回答已经保留。"
                     ui = {"interrupted": True}
                 if (
                     unverified(text, initial)
@@ -606,25 +688,9 @@ async def run(db, sid, user, initial):
                             or any(t["function"]["name"] in ("web_search", "search_poi") for t in calls)
                         ):
                             raise ValueError("写入未完成，请先核对真实工具结果")
-                        if args.get("field") == "company_address":
-                            text = args.get("question")
-                            if not isinstance(text, str) or not text.strip() or len(text) > 400:
-                                raise ValueError("请提供需要核对的经营地址问题")
-                            ui = {"mode": "address", "field": "company_address"}
-                        else:
-                            ui = interactions.question(args, s)
-                            text, options = ui.pop("text"), ui.pop("options")
-                        if (
-                            intro_text
-                            and not unverified(intro_text, initial)
-                            and not re.search(
-                                r"<|[{}]|(?:ask_merchant|apply_profile_patch|tool_calls|web_search)",
-                                intro_text,
-                            )
-                        ):
-                            intro = merchant_text(intro_text).strip()
-                            if intro and intro not in text and not same_question(intro, text):
-                                text = intro + "\n" + text
+                        ui = interactions.question(args, s)
+                        text, options = ui.pop("text"), ui.pop("options")
+                        text = card_text(intro_text, text, initial)
                         result = dict(displayed=True, question=text)
                     elif fn == "mark_topic":
                         with db.edit(sid, "topic") as s:
@@ -686,6 +752,16 @@ async def run(db, sid, user, initial):
                         if user.get("action") == "address" and user.get("applied"):
                             raise ValueError("已由商家提交地址，请使用最新档案")
                         yield "status", {"message": "正在把确认的内容写入档案…"}
+                        if "name" in user.get("applied", []) and any(
+                            isinstance(op, dict)
+                            and (
+                                op.get("field") == "name"
+                                or op.get("id") == (user.get("question") or {}).get("edit_id")
+                            )
+                            and op.get("op") in ("edit", "delete")
+                            for op in (args.get("operations") or [])
+                        ):
+                            raise ValueError("已按商家的点选更新名称，按最新档案回应，无需再操作名称")
                         signature = json.dumps(args.get("operations"), sort_keys=True, ensure_ascii=False)
                         if signature in attempted:
                             raise ValueError(
@@ -711,12 +787,20 @@ async def run(db, sid, user, initial):
                         ):
                             try:
                                 ui = interactions.question(followup, s)
-                            except ValueError as exc:
-                                errors.append({"reason": str(exc)})
+                            except interactions.InvalidCard as exc:
+                                errors.append(
+                                    {
+                                        "reason": str(exc)
+                                        + "。只修正下一题，保留原主题，勿重写已成功的操作。"
+                                    }
+                                )
+                                if not repaired and left > 1:
+                                    repair = True
+                                else:
+                                    text = "刚才的输入已保留，下一题暂时没能生成合适的选项。"
                             else:
                                 text, options = ui.pop("text"), ui.pop("options")
-                                if followup.get("field") == "company_address":
-                                    options, ui = [], {"mode": "address", "field": "company_address"}
+                                text = card_text(intro_text, text, initial)
                         result = dict(
                             changed=fields,
                             errors=errors,
@@ -741,10 +825,17 @@ async def run(db, sid, user, initial):
                             site=args.get("site_name"),
                         )
                         yield "search.completed", {"search": r}
+                        s = db.read(sid)
                         result = prompt.results(r)
                     else:
                         raise ValueError("该工具不可用，请基于当前档案收尾")
                 except (ValueError, KeyError, TypeError) as exc:
+                    if isinstance(exc, interactions.InvalidCard):
+                        if not repaired and left > 1:
+                            repair = True
+                        else:
+                            text = "这次没能生成合适的候选，刚才的消息已保留。"
+                            ui = {"interrupted": True}
                     why = str(exc) if isinstance(exc, ValueError) else "工具参数格式不正确"
                     write_ok = False
                     if fn == "apply_profile_patch":
@@ -798,10 +889,11 @@ async def run(db, sid, user, initial):
         if not text:
             text = "这条回答已保留。刚才没能整理完，你接着说时我会先核对这条补充。"
             ui = {"interrupted": True}
-    if ui.get("mode") in ("single", "multi") and not ui.get("source_ids"):
-        options = [opt for opt in options if merchant_text(opt) == opt]
-        if not options:
-            ui["mode"] = "free"
+    if ui.get("mode") in ("single", "multi"):
+        if len(options) < (1 if ui.get("source_ids") else 2) or any(
+            merchant_text(opt) != opt for opt in options
+        ):
+            text, options, ui = "暂时没有合适的候选，已保留你刚才的消息。", [], {"interrupted": True}
     if ui.get("mode") in ("single", "multi"):
         text = re.sub(r"（(?:可多选|多选|单选)）", "", text).strip() + (
             "（可多选）" if ui["mode"] == "multi" else "（单选）"

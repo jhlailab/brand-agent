@@ -230,11 +230,11 @@ defineExpose({
               <p v-else-if="message.role === 'user'">{{ message.text }}</p>
               <p v-else><template v-for="(chunk, i) in questionText(message).split(/(\*\*[^*\n]+\*\*)/g)" :key="i"><strong v-if="i % 2">{{ chunk.slice(2, -2) }}</strong><template v-else>{{ chunk }}</template></template></p>
               <small v-if="message.superseded" class="muted">档案已手动更新，按最新资料继续。</small>
-              <AddressCard v-if="index===session.messages.length-1 && !busy && !message.superseded && (message.mode==='address'||message.source_ids?.length)" :session="session" @update="emit('update',$event)" @respond="respond" />
+              <AddressCard v-if="index===session.messages.length-1 && !busy && !message.superseded && message.mode==='address'" :session="session" :place-ids="message.place_ids" @update="emit('update',$event)" @respond="respond" />
               <div v-if="message.review_items?.length && (message.superseded || (session.messages[index+1] && !['confirm','reject'].includes(session.messages[index+1]?.action||'')))" class="picked">
                 <span v-for="item in message.review_items" :key="item.id">{{item.scope}} {{item.value}}</span>
               </div>
-              <ReplyActions v-if="message.role === 'assistant' && index === session.messages.length - 1 && !message.superseded && message.mode!=='address' && !message.source_ids?.length"
+              <ReplyActions v-if="message.role === 'assistant' && index === session.messages.length - 1 && !message.superseded && message.mode!=='address'"
                 v-show="!busy" :inert="busy" @update="emit('update',$event)" :key="message.id"  v-model:selection="selection" :session="session" :message="message" @respond="respond" />
             </div>
           </div>
