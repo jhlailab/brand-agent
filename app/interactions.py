@@ -141,18 +141,27 @@ def respond(s, text, action):
     p = s["profile"]
     prev = s["messages"][-1]
     clicked = action is not None
-    if not action:
-        action = _affirmative(text, prev, p)
+
     if not action:
         free = message("user", text)
         if prev.get("role") == "assistant":
             free["reply_to"] = prev["id"]
-            if prev.get("mode"):
+            if prev.get("mode") and not prev.get("superseded"):
+                free["question"] = {
+                    k: prev[k]
+                    for k in ("id", "text", "field", "mode", "topic", "scope", "options")
+                    if k in prev
+                }
                 free["in_context_of"] = prev["text"]
         return free, []
     kind = action["kind"]
     if (prev["role"] != "assistant" and kind not in ("confirm", "edit", "reject", "later")) or (
-        clicked and (action["message_id"] != prev["id"] or action["expected_revision"] != p["revision"])
+        clicked
+        and (
+            prev.get("superseded")
+            or action["message_id"] != prev["id"]
+            or action["expected_revision"] != p["revision"]
+        )
     ):
         raise profile.ConflictError("问题已更新，请按最新档案操作")
     if (
@@ -224,6 +233,8 @@ def respond(s, text, action):
         changed = profile.apply(p, [op], p["revision"])
         user = message("user", "修改并确认" + profile.FIELDS[fact["field"]][0] + "为" + text)
     elif kind in ("later", "skip", "na", "private", "custom", "none"):
+        if kind == "later" and not prev.get("review"):
+            raise ValueError("本条没有待核对的候选")
         user = message(
             "user",
             {
@@ -241,7 +252,7 @@ def respond(s, text, action):
             s["rejected_sources"] = list(set(s.get("rejected_sources", [])) | set(prev["source_ids"]))
     elif kind in ("confirm", "reject"):
         ids = action.get("fact_ids", [])
-        shown = set(pending_ids(s)) if clicked else set(prev.get("review", []))
+        shown = set(prev.get("review", []))
         chosen = [f for f in p["facts"] if f["id"] in ids and f["status"] == "pending"]
         if not ids or not set(ids) <= shown or len(chosen) != len(ids):
             raise profile.ConflictError("候选资料已变更，请查看最新档案")
@@ -283,9 +294,7 @@ def respond(s, text, action):
             ]
         changed = profile.apply(p, [{"op": kind, "id": i} for i in ids], p["revision"])
         user.update(fact_ids=ids)
-        user["selected"] = [
-            (f["scope"] + " · " if f.get("scope") else "") + f["value"] for f in chosen
-        ]
+        user["selected"] = [(f["scope"] + " · " if f.get("scope") else "") + f["value"] for f in chosen]
         for f in p["facts"]:
             if f["id"] in ids:
                 f["evidence"]["confirmation"] = dict(message_id=user["id"], via="review")
@@ -314,7 +323,9 @@ def respond(s, text, action):
         user["selected"] = labels
         user["supplement"] = text
         user["question"] = {
-            k: prev[k] for k in ("text", "topic", "mode", "options", "field", "scope", "atomic") if k in prev
+            k: prev[k]
+            for k in ("text", "topic", "mode", "options", "field", "scope", "atomic")
+            if k in prev
         }
         if prev.get("mode") == "single" and len(indices) > 1:
             raise ValueError("这道问题只能选择一项")
@@ -383,22 +394,37 @@ def respond(s, text, action):
             v
             for v in labels
             if not any(
-                f["value"] == v and f["field"] == prev.get("field") and f["evidence"].get("message_id") == user["id"]
+                f["value"] == v
+                and f["field"] == prev.get("field")
+                and f["evidence"].get("message_id") == user["id"]
                 for f in p["facts"]
             )
         ]
     if prev.get("mode") and kind in ("select", "skip", "none", "custom", "na", "private"):
         if "question" not in user:
             user["question"] = {
-                k: prev[k] for k in ("text", "topic", "mode", "options", "field", "scope", "atomic") if k in prev
+                k: prev[k]
+                for k in ("text", "topic", "mode", "options", "field", "scope", "atomic")
+                if k in prev
             }
+        if kind in ("skip", "na", "private") or (
+            kind == "select" and changed and not user.get("unprocessed") and not user.get("supplement")
+        ):
+            s.setdefault("open_questions", {}).pop(prev["id"], None)
         s.setdefault("responses", []).append(
             dict(
                 topic=prev.get("topic") or prev["text"],
                 field=prev.get("field"),
-                result=kind,
+                message_id=prev["id"],
+                result="submitted" if kind == "custom" else kind,
                 answer=user["text"][:300],
             )
+        )
+    if kind in ("confirm", "reject", "edit"):
+        s["deferred_reviews"] = [q for q in s.get("deferred_reviews", []) if q in pending_ids(s)]
+    if kind == "later":
+        s["deferred_reviews"] = list(
+            dict.fromkeys([*s.get("deferred_reviews", []), *prev.get("review", [])])
         )
     if kind in ("confirm", "reject", "edit", "later"):
         user["reviewed"] = (
@@ -406,6 +432,8 @@ def respond(s, text, action):
             if kind in ("confirm", "reject")
             else []
         )
+    if user.get("question"):
+        user["question"]["id"] = prev["id"]
     user.update(action=kind, reply_to=prev["id"], applied=list(dict.fromkeys(changed)))
     return user, user["applied"]
 
@@ -428,8 +456,6 @@ def question(args, state):
         or mode not in ("single", "multi", "free")
     ):
         raise ValueError("请提出一个简短的具体问题并给出回答方式")
-    if re.search(r"复述|逐字|请回复[「“]|请照着|品牌定位|撰写|请补充.{0,15}、", text):
-        raise ValueError("换成一个商家能直接点选回答的具体经营问题，不要求复述")
     if not isinstance(values, list):
         raise ValueError("选项须为短语数组")
     options = []
@@ -459,10 +485,15 @@ def question(args, state):
         scope = ""
     if field in profile.SCOPED and scope and scope not in text:
         raise ValueError("请在问题中写清具体是哪项业务，不要求商家在选项中重复业务名称")
-    if field in profile.SCOPED and scope and not any(
-        scope in m["text"] for m in state["messages"] if m["role"] == "user"
-    ) and not any(
-        scope in (f.get("scope"), f["value"]) for f in state["profile"]["facts"] if f["status"] == "confirmed"
+    if (
+        field in profile.SCOPED
+        and scope
+        and not any(scope in m["text"] for m in state["messages"] if m["role"] == "user")
+        and not any(
+            scope in (f.get("scope"), f["value"])
+            for f in state["profile"]["facts"]
+            if f["status"] == "confirmed"
+        )
     ):
         field = None
     if field:
@@ -479,29 +510,13 @@ def question(args, state):
             for opt in options
         ):
             field = None
-    previous = state["messages"][-1] if state["messages"] else None
-    if previous and previous.get("selected") and options and previous.get("question"):
-        # Don't turn a short answer into another card by prefixing the product name.
-        chosen = previous["selected"]
-        if all(any(v in opt for v in chosen) for opt in options) and (
-            len(options) > 1 or options[0] in chosen
-        ):
-            raise ValueError("已回答过这组内容，不要改写后再确认，请问尚未知的具体细节")
-    if mode == "free" and (
-        args.get("exact_input") is not True or field in DIRECT or args.get("field") in DIRECT
-    ):
-        raise ValueError(
-            "普通经营问题请用 single 或 multi 给出具体可选答案。特殊精确输入须指定 exact_input"
-        )
+    if mode == "free":
+        options = []
     if mode != "free" and not options:
         raise ValueError("请给出紧扣问题的非敏感、具体回答选项")
     meta = {k: str(args.get(k) or "")[:300] for k in ("topic", "purpose", "grounding", "reason", "scope")}
     meta["scope"] = scope[:300]
     meta["topic"] = meta["topic"] or text
-    if any(
-        r["topic"] == meta["topic"] and r["result"] in ("private", "na") for r in state.get("responses", [])
-    ):
-        raise ValueError("该主题不适用或不便透露")
     return dict(
         text=text.strip(),
         mode=mode,
@@ -510,3 +525,29 @@ def question(args, state):
         atomic=bool(field),
         **meta,
     )
+
+
+def mark_topic(state, message_id, status):
+    allowed = {"open", "answered", "unknown", "skip", "na", "private"}
+    if not isinstance(status, str) or status not in allowed:
+        raise ValueError("无效的话题处理状态")
+    question = next(
+        (m for m in state["messages"] if m["id"] == message_id and m["role"] == "assistant"), None
+    )
+    if not question or not question.get("mode"):
+        raise ValueError("找不到对应的问题")
+    record = dict(
+        message_id=message_id, topic=question.get("topic") or question["text"], field=question.get("field")
+    )
+    record.update(
+        revision=question.get("revision"), id=message_id, text=question["text"], scope=question.get("scope")
+    )
+    active = state.setdefault("open_questions", {})
+    if status == "open":
+        active[message_id] = record
+    else:
+        active.pop(message_id, None)
+    responses = state.setdefault("responses", [])
+    responses[:] = [r for r in responses if r.get("message_id") != message_id]
+    responses.append(dict(**record, result=status))
+    return dict(**record, result=status)

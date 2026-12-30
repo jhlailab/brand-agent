@@ -229,11 +229,11 @@ async def search(kind: str, query: str, city: str = "", *, brand: str = "", manu
     result.update(query=query, city=city)
     try:
         request = _request(provider, query, city)
-        async with (
-            asyncio.timeout(16),
-            httpx.AsyncClient(timeout=12, follow_redirects=False, trust_env=False) as client,
-        ):
-            response = await client.send(request)
+        async with asyncio.timeout(16):
+            from .model import connection
+
+            request.extensions["timeout"] = httpx.Timeout(12).as_dict()
+            response = await connection().send(request)
             if not response.is_success:
                 return {
                     **result,

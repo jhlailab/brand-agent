@@ -72,6 +72,7 @@ def view(state):
         "name": result["payload"]["name"] or "未命名品牌",
         "export": result,
         "paused": state.get("stopped", False),
+        "last_run": state.get("last_run"),
         "extra": state.get("extra", {}),
     }
 

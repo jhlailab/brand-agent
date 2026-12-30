@@ -37,6 +37,11 @@ export interface Operation {
 }
 export type Patch = (operations: Operation[], revision: number) => Promise<void>
 export interface Message {
+  request_id?: string
+  superseded?: boolean
+  reply_to?:string
+
+  review_items?: {id:string;value:string;scope?:string}[]
   id: string
   role: 'user' | 'assistant'
   text: string
@@ -48,7 +53,7 @@ export interface Message {
   reviewed?: {scope?:string; value:string}[]
   selected?: string[]
   supplement?: string
-  reply_to?:string
+
   action?:string
 
   at: string
@@ -106,6 +111,8 @@ export interface Config {
   poi_ready: boolean
 }
 export interface Session {
+  active_run?: string
+  last_run?: {id:string;state:'failed'|'cancelled'|'waiting'|'completed'}
   paused?: boolean
   id: string
   name: string
@@ -142,7 +149,7 @@ export class ApiError extends Error {
 }
 export function errorText(error: unknown) {
   if (error instanceof ApiError) return error.message
-  return '连接中断，请检查本地服务，重新打开档案查看已保存的内容。'
+  return '连接暂时不可用，已接收的消息会保留。连接恢复后可以继续聊天。'
 }
 async function request(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST', signal?: AbortSignal) {
   const response = await fetch('/api' + path, {
@@ -160,6 +167,7 @@ export async function api<T>(path: string, body?: unknown, method?: string): Pro
   return await response.json()
 }
 export type StreamEvent =
+  | { type: 'assistant.reset' | 'run.started', data: Record<string,unknown> }
   | { type: 'status' | 'error', data: { message: string } }
   | { type: 'search.completed', data: { search: Search } }
   | { type: 'profile.updated', data: { session: Session, changed_fields: Field[] } }
@@ -167,9 +175,33 @@ export type StreamEvent =
   | { type: 'turn.completed', data: { session: Session } }
 
 export async function stream(id: string, text: string, signal: AbortSignal,
-  receive: (event: StreamEvent) => void, action?: ReplyAction) {
-  const body = action ? { text, action } : text ? { text } : { text, initial: true }
-  const response = await request('/sessions/' + id + '/messages', body, 'POST', signal)
+  receive: (event: StreamEvent) => void, action: ReplyAction | undefined, runId: string,
+  resume: boolean, revision?: number) {
+  const path = '/sessions/' + id
+  const body = { text, action, initial: !text && !action && revision === undefined,
+    request_id: runId, edit_revision: revision }
+  let cursor = 0
+  for (let attempt=0; attempt<4; attempt++) {
+    try {
+      const reconnect = resume || attempt>0
+      const response = reconnect
+        ? await request(path+'/runs/'+runId+'?after='+cursor, undefined,'GET',signal)
+        : await request(path+'/messages',body,'POST',signal)
+      await readEvents(response, (event,n) => {
+        if (n <= cursor) return
+        receive(event)
+        cursor = n
+      })
+      return
+    } catch (e) {
+      if (signal.aborted || attempt===3 || e instanceof ApiError) throw e
+      receive({type:'status',data:{message:'正在恢复本轮回复…'}})
+      await new Promise(resolve=>setTimeout(resolve, 450 * (attempt+1)))
+    }
+  }
+}
+
+async function readEvents(response: Response, receive: (event: StreamEvent,n:number)=>void) {
   const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
   let buffer = ''
   let completed = false
@@ -184,7 +216,9 @@ export async function stream(id: string, text: string, signal: AbortSignal,
         const type = lines.find(s => s.startsWith('event:'))?.slice(6).trim()
         const data = lines.filter(s => s.startsWith('data:')).map(s => s.slice(5)).join('\n')
         if (!type || !data) continue
-        receive({ type, data: JSON.parse(data) } as StreamEvent)
+        const serial = Number(lines.find(s => s.startsWith('id:'))?.slice(3))
+        if (!Number.isSafeInteger(serial) || serial<=0) throw new Error('事件序号无效')
+        receive({ type, data: JSON.parse(data) } as StreamEvent,serial)
         if (type === 'turn.completed' || type === 'error') completed = true
       }
       if (done) break

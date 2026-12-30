@@ -122,12 +122,13 @@ function submit() {
         <span>{{ warning }}</span><button aria-label="关闭" class="icon" @click="warning = ''"><X /></button>
       </div>
       <template v-for="r in rows" :key="r.field">
-        <article v-if="r.facts.length" :id="'field-' + r.field" class="field" :data-field="r.field"
+        <article v-if="editing || r.facts.length || r.noAddress" :id="'field-' + r.field" class="field" :data-field="r.field"
           :class="{ changed: changed.includes(r.field) }">
           <div class="field-label">
             <component :is="r.icon" />{{ labels[r.field] }}
           </div>
           <div class="field-content" :class="{ compact: !editing && r.facts.length>1 }">
+            <p v-if="r.noAddress" class="muted">无实体经营地址</p>
             <div v-for="(f,i) in r.visible" :key="f.id" class="fact">
               <div v-if="!editing && f.scope && f.scope!==r.visible[i-1]?.scope" class="business">{{f.scope}}</div>
               <div class="fact-line">

@@ -134,6 +134,10 @@ async function patch(operations: Operation[], expected_revision: number) {
       return byField(prev) !== byField(next)
     })
     update(next, differences)
+    if (next.messages.at(-1)?.superseded && !next.paused && config.value?.model_ready) {
+      await nextTick()
+      chat.value?.edited(next.revision)
+    }
     notify('档案已更新')
   } catch (e) {
     if (e instanceof ApiError && e.status === 409) await refresh()
@@ -235,7 +239,6 @@ onMounted(async () => {
     <main v-else class="workspace" :class="{ showProfile: panel }">
       <button class="mobile-profile row" data-testid="mobile-profile" :aria-expanded="panel" @click="panel = !panel">
         <BookOpen />品牌资料
-        <span v-if="pending" class="pending">{{ pending }} 项待确认</span>
         <ChevronDown :class="{ flipped: panel }"/>
       </button>
       <Profile :session="current" :changed="changed" :patch="patch" :key="'p' + current.id" />

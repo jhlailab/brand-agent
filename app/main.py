@@ -1,19 +1,22 @@
 """Local same-origin server for the Vue application and its streaming API."""
 
 import asyncio
-import logging
+from uuid import uuid4
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from contextlib import asynccontextmanager
+from .runs import Run
+from . import model
 from . import agent, interactions, profile, search
 from .config import ROOT, public_config, setting
-from .store import Store, encode, view
+from .store import Store, message, view
 
 
 class Input(BaseModel):
@@ -47,6 +50,8 @@ class Action(Input):
 class Turn(Input):
     text: str = Field(default="", max_length=16000)
     initial: bool = False
+    request_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{8,80}$")
+    edit_revision: int | None = Field(default=None, ge=1)
     action: Action | None = None
 
 
@@ -56,10 +61,20 @@ class Edit(Input):
 
 
 def create_app(path: Path | None = None):
-    app = FastAPI(title="Brand Agent", version="1.1")
+    @asynccontextmanager
+    async def lifespan(app):
+        yield
+        tasks = [j.task for j in runs.values() if j.status == "running"]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await model.close()
+
+    app = FastAPI(lifespan=lifespan, title="Brand Agent", version="1.1")
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
     app.state.store = store = Store(path or ROOT / setting("BRAND_DB", "data/brands.sqlite3"))
     running = set()
+    runs: dict[str, Run] = {}
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
@@ -128,11 +143,18 @@ def create_app(path: Path | None = None):
         if sid in running:
             raise HTTPException(409, "助手正在回复，请等本轮结束再删除。")
         store.delete(sid)
+        runs.pop(sid, None)
         return {"deleted": sid}
 
     @app.get("/api/sessions/{sid}")
     async def read(sid: str):
-        return view(store.read(sid))
+        result = view(store.read(sid))
+        job = runs.get(sid)
+        if job and job.status == "running":
+            result["active_run"] = job.id
+        elif job:
+            result["last_run"] = {"id": job.id, "state": job.status}
+        return result
 
     @app.get("/api/sessions/{sid}/export")
     async def export(sid: str):
@@ -153,16 +175,43 @@ def create_app(path: Path | None = None):
                     no_address=p["no_address"],
                 )
             )
-            s["edits"] = s["edits"][-12:]
+            last = s["messages"][-1]
+            if last.get("mode") or last.get("review") or last.get("source_ids"):
+                last["superseded"] = True
         return view(s)
 
     @app.post("/api/sessions/{sid}/messages")
     async def submit(sid: str, body: Turn):
+        rid = body.request_id or uuid4().hex
+        current = runs.get(sid)
+        if current and current.id == rid:
+            if not current.events and current.status != "running":
+                raise HTTPException(409, "本轮已结束，请查看已保存的对话")
+            return current.subscribe()
         if sid in running:
             raise HTTPException(409, "助手正在回复，请稍后再发送")
         with store.edit(sid, "turn", initial=body.initial) as s:
+            if any(m.get("request_id") == rid for m in s["messages"]):
+                raise HTTPException(409, "这条消息已接收，请查看对话记录")
             changed = []
-            if body.initial:
+            if body.edit_revision is not None:
+                if any(m.get("edit_revision") == body.edit_revision for m in s["messages"]):
+                    raise HTTPException(409, "已根据本次编辑更新对话")
+                if (
+                    body.text
+                    or body.action
+                    or body.initial
+                    or s["profile"]["revision"] != body.edit_revision
+                ):
+                    raise HTTPException(409, "请按最新档案继续")
+                if not s.get("edits") or s["edits"][-1]["revision"] != body.edit_revision:
+                    raise HTTPException(409, "没有本次手动修改")
+                user = message("user", "我刚在左侧手动修改了资料，请按最新档案接着聊。")
+                user.update(
+                    action="manual", edit_revision=body.edit_revision, reply_to=s["messages"][-1]["id"]
+                )
+                s["messages"].append(user)
+            elif body.initial:
                 if body.text or body.action or s["started"]:
                     raise HTTPException(409, "当前档案已创建，请直接继续对话")
                 user = s["messages"][0]
@@ -173,28 +222,36 @@ def create_app(path: Path | None = None):
                     s, body.text, body.action.model_dump() if body.action else None
                 )
                 s["messages"].append(user)
+            if s.get("last_run", {}).get("state") in ("failed", "cancelled") and not body.initial:
+                user["previous_state"] = s["last_run"]["state"]
+            user["request_id"] = rid
             s["started"] = True
         running.add(sid)
-
-        async def events():
-            try:
-                if changed:
-                    update = dict(session=view(s), changed_fields=changed)
-                    yield f"event: profile.updated\ndata: {encode(update)}\n\n"
-                async for event, data in agent.run(store, sid, user, body.initial):
-                    yield f"event: {event}\ndata: {encode(data)}\n\n"
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logging.error("会话 %s 本轮中断 (%s)", sid, type(exc).__name__)
-                detail = {"message": "本轮处理失败。已保存的内容仍在，请重新打开档案。"}
-                yield f"event: error\ndata: {encode(detail)}\n\n"
-            finally:
-                running.discard(sid)
-
-        return StreamingResponse(
-            events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"}
+        runs[sid] = job = Run(rid)
+        job.task = asyncio.create_task(
+            job.produce(store, sid, user, body.initial, changed, running), name=f"brand:{rid}"
         )
+        return job.subscribe()
+
+    @app.get("/api/sessions/{sid}/runs/{rid}")
+    async def follow(sid: str, rid: str, after: int = 0):
+        job = runs.get(sid)
+        if not job or job.id != rid or (not job.events and job.status != "running"):
+            raise HTTPException(404, "本轮已结束，请查看已保存的对话")
+        if not 0 <= after <= len(job.events):
+            raise HTTPException(422, "事件序号无效")
+        return job.subscribe(after)
+
+    @app.post("/api/sessions/{sid}/runs/{rid}/stop")
+    async def stop_turn(sid: str, rid: str):
+        job = runs.get(sid)
+        if not job or job.id != rid:
+            raise HTTPException(404, "找不到本轮")
+        if job.status == "running" and not job.stop_requested:
+            job.stop_requested = True
+            # Scheduling cancellation lets even a not-yet-started job enter its cleanup block.
+            asyncio.get_running_loop().call_soon(job.task.cancel)
+        return {"id": rid, "state": job.status}
 
     app.mount("/", StaticFiles(directory=ROOT / "frontend" / "dist", html=True, check_dir=False), name="ui")
     return app

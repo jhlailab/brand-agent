@@ -4,7 +4,7 @@ import {
   ArrowUp, ChevronDown, CircleAlert, ExternalLink, Globe2, LoaderCircle, MapPin, Square, X,
 } from 'lucide-vue-next'
 import {
-  stream, errorText, externalUrl, localTime, type Config, type Field, type Search, type Session,
+  stream, api, ApiError, errorText, externalUrl, localTime, type Config, type Field, type Search, type Session,
   type Message, type ReplyAction, type ReplyIntent,
 } from './api'
 import Modal from './Modal.vue'
@@ -19,7 +19,6 @@ const emit = defineEmits<{
   settings: []
 }>()
 const text = ref('')
-const pending = computed(() => props.session.facts.filter(f=>f.status==='pending').map(f=>f.id))
 const selection = ref<number[]>([])
 const latest = computed(() => props.session.messages.at(-1))
 watch([() => latest.value?.id, () => props.session.revision], () => { selection.value = [] })
@@ -81,7 +80,35 @@ watch(text, async () => {
   input.value.style.height = 'auto'
   input.value.style.height = input.value.scrollHeight + 'px'
 })
-onMounted(showLatest)
+let runId = ''
+function stopTurn() {
+  if (busy.value && runId) {
+    api('/sessions/'+props.session.id+'/runs/'+runId+'/stop',{}).catch(e=>{warning.value=errorText(e)})
+  }
+}
+function resumeActive() {
+  const id = props.session.active_run
+  if (id && !busy.value) void send('',false,undefined,'',id)
+}
+onMounted(() => {
+  showLatest()
+  if (latest.value?.role==='user' && props.session.last_run?.state==='cancelled') {
+    warning.value='上轮已停止，已保存的资料会保留。'
+  } else if(latest.value?.role==='user' && props.session.last_run?.state==='failed') {
+    warning.value='上轮未能完成，你的输入已保留。可以接着聊。'
+  }
+  resumeActive()
+})
+function restoreOnReconnect() {
+  if (!busy.value) api<Session>('/sessions/'+props.session.id).then(async s => {
+    if (busy.value || s.id!==props.session.id) return
+    emit('update',s)
+    await nextTick()
+    resumeActive()
+  }).catch(()=>{})
+}
+onMounted(()=>window.addEventListener('online',restoreOnReconnect))
+onBeforeUnmount(()=>window.removeEventListener('online',restoreOnReconnect))
 onBeforeUnmount(() => {
   clearInterval(clock)
   controller?.abort()
@@ -92,7 +119,7 @@ function picked(m: Message) {
 }
 function respond(intent: ReplyIntent, label = '') {
   const message = latest.value
-  if (!message) return
+  if (!message || busy.value) return
   const action = { ...intent, message_id: message.id, expected_revision: props.session.revision }
 
 
@@ -109,12 +136,13 @@ function respond(intent: ReplyIntent, label = '') {
 function submit() {
   send()
 }
-async function send(message = text.value, initial = false, action?: ReplyAction, preview?: string) {
+async function send(message = text.value, initial = false, action?: ReplyAction, preview?: string, resumeId?: string, editRevision?: number) {
   message = message.trim()
-  if (busy.value || (!initial && ((!message && !action) || (!action && disabled.value)))) return
+  if (busy.value || (!resumeId && editRevision===undefined && !initial && ((!message && !action) || (!action && disabled.value)))) return
+  runId = resumeId || crypto.randomUUID()
   const call = new AbortController()
   controller = call
-  const fromComposer = (!action || action.kind === 'select') && message === text.value.trim()
+  const fromComposer = !action && !resumeId && editRevision===undefined && message === text.value.trim()
   if (fromComposer) text.value = ''
   historyLength.value = props.session.messages.length
   draft.value = preview || message
@@ -127,22 +155,36 @@ async function send(message = text.value, initial = false, action?: ReplyAction,
   let received = false
   try {
     await stream(props.session.id, message, call.signal, event => {
-      received = true
+      if (event.type === 'run.started') received = true
       switch (event.type) {
         case 'status': step.value = event.data.message; break
+        case 'assistant.reset': answer.value=''; break
         case 'assistant.delta': answer.value += event.data.text; break
         case 'search.completed': extra.value.push(event.data.search); break
         case 'profile.updated': emit('update', event.data.session, event.data.changed_fields); break
         case 'turn.completed': emit('update', event.data.session); break
         case 'error': warning.value = event.data.message; emit('refresh'); break
       }
-    }, action)
+    }, action, runId, !!resumeId, editRevision)
   } catch (e) {
     if (fromComposer && !received && !text.value && !call.signal.aborted) text.value = message
     warning.value = call.signal.aborted ? '已停止本轮，已保存的资料会保留。' : errorText(e)
-    emit('refresh')
+    if (!call.signal.aborted && (received || !(e instanceof ApiError) || e.status===409)) {
+      try {
+        const saved = await api<Session>('/sessions/'+props.session.id)
+        emit('update', saved)
+        if (saved.messages.some(m=>m.request_id===runId) && fromComposer && text.value===message) text.value=''
+        if (saved.active_run === runId) {
+          warning.value = '回复仍在后台生成，重新打开档案可接着查看。'
+        } else if (saved.last_run?.id === runId && saved.last_run.state!=='failed') {
+          warning.value = ''
+        }
+      } catch { /* The disconnected client keeps the unsent draft. */ }
+    }
   } finally {
+    if (received && props.session.messages.length>historyLength.value) selection.value = []
     controller = undefined
+    runId = ""
     busy.value = false
     answer.value = draft.value = step.value = ''
     extra.value = []
@@ -155,7 +197,10 @@ function enter(event: KeyboardEvent) {
   event.preventDefault()
   submit()
 }
-defineExpose({ start: () => send('', true) })
+defineExpose({
+  start: () => send('', true),
+  edited: (revision:number) => send('',false,undefined,'',undefined,revision)
+})
 </script>
 
 <template>
@@ -171,7 +216,7 @@ defineExpose({ start: () => send('', true) })
     <div ref="transcript" class="transcript scroll" @scroll="checkScroll">
       <div class="conversation">
         <template v-for="(message, index) in session.messages" :key="message.id">
-          <div v-if="(index!==0 || message.role!=='user') && message.text!=='继续完善'" class="message" :class="message.role">
+          <div v-if="(index!==0 || message.role!=='user') && message.action!=='manual'" class="message" :class="message.role">
             <img v-if="message.role === 'assistant'" src="/mark.svg" alt="助手">
             <div class="message-content">
               <div v-if="message.role==='user' && picked(message).length" class="picked">
@@ -181,9 +226,13 @@ defineExpose({ start: () => send('', true) })
               </div>
               <p v-else-if="message.role === 'user'">{{ message.text }}</p>
               <p v-else><template v-for="(chunk, i) in questionText(message).split(/(\*\*[^*\n]+\*\*)/g)" :key="i"><strong v-if="i % 2">{{ chunk.slice(2, -2) }}</strong><template v-else>{{ chunk }}</template></template></p>
-              <AddressCard v-if="index===session.messages.length-1 && !busy && (message.mode==='address'||message.source_ids?.length)" :session="session" @update="emit('update',$event)" @respond="respond" />
-              <ReplyActions v-if="message.role === 'assistant' && index === session.messages.length - 1 && !busy"
-                @update="emit('update',$event)" :key="message.id+session.revision"  v-model:selection="selection" :session="session" :message="{...message,review:pending.length ? pending : undefined}" @respond="respond" />
+              <small v-if="message.superseded" class="muted">档案已手动更新，按最新资料继续。</small>
+              <AddressCard v-if="index===session.messages.length-1 && !busy && !message.superseded && (message.mode==='address'||message.source_ids?.length)" :session="session" @update="emit('update',$event)" @respond="respond" />
+              <div v-if="message.review_items?.length && (message.superseded || (session.messages[index+1] && !['confirm','reject'].includes(session.messages[index+1]?.action||'')))" class="picked">
+                <span v-for="item in message.review_items" :key="item.id">{{item.scope}} {{item.value}}</span>
+              </div>
+              <ReplyActions v-if="message.role === 'assistant' && index === session.messages.length - 1 && !message.superseded && message.mode!=='address' && !message.source_ids?.length"
+                v-show="!busy" :inert="busy" @update="emit('update',$event)" :key="message.id"  v-model:selection="selection" :session="session" :message="message" @respond="respond" />
             </div>
           </div>
           <div v-if="index === 0 && searchLog.length" class="searches">
@@ -216,7 +265,7 @@ defineExpose({ start: () => send('', true) })
           :disabled="disabled && !busy" :maxlength="16000" @keydown="enter"
           :placeholder="offline ? '未配置对话模型，可手动编辑品牌资料' : '可以回答问题，也可以直接提问或修改资料…'" />
         <button v-if="busy" type="button" class="primary icon send" aria-label="停止" title="停止"
-          @click="controller?.abort()"><Square fill="currentColor" /></button>
+          @click="stopTurn"><Square fill="currentColor" /></button>
         <button v-else class="primary icon send" aria-label="发送" title="发送" data-testid="send"
           :disabled="disabled || !text.trim()"><ArrowUp /></button>
       </form>

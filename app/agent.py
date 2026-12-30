@@ -9,35 +9,31 @@ import httpx
 
 from . import interactions, model, profile, prompt, search
 from .config import limits, public_config
-from .store import encode, message, view, merchant_text
+from .runs import record
+from .store import encode, message, view, merchant_text, uid
 
-STOP = re.compile(
-    r"(?:先这样|先到这|就这样|(?:先|暂时)?不聊了|结束(?:吧|对话|采集)?|不用再问|停止(?:提问|采集)?|先保存)[了吧。！! ]*$"
-)
-SUMMARY = re.compile(
-    r"^(?:帮我|请|麻烦|先|现在|可以|再)*(?:整理|汇总|总结|预览|保存|导出)(?:一下|下|资料|档案|吧|品牌资料|草稿)*[。！! ]*$"
-)
 CLAIM = re.compile(
     r"已(?:经)?(?:帮你|为你|替你|将.{0,18})?(?:记好|登记|记下|记录|记入|存入|写入|填好|填入|添加|录入|补上|补充|更新|修改|改成|删除|移除|删掉|确认了)|(?:记录|改好|记下|记好|写入|补上|补充|删掉|移除|更新|修改|删除|加上)了"
 )
-OPTIONS = re.compile(r"(?:^|\n)\s*(?:\*{0,2}选项[：:]\*{0,2})")
 
 
-def summary(state):
-    result = view(state)["export"]
-    confirmed = [v for k, v in result["payload"].items() if v and k in profile.REQUIRED]
-    return "档案已保存。" + ("、".join(confirmed) + "。" if confirmed else "") + "随时可以继续补充。"
-
-
-def parse_reply(raw):
-    parts = OPTIONS.split(raw, maxsplit=1)
-    options = []
-    if len(parts) == 2:
-        for option in re.split(r"[|｜\n]", parts[1]):
-            text = option.strip(" *")
-            if 0 < len(text) <= 80 and text not in options:
-                options.append(text)
-    return parts[0].strip(), options[:6]
+def safe_prefix(raw):
+    """Emit verified clauses and the safe prefix of the current unfinished clause."""
+    block = re.search(
+        r"<|[{}\x60]|ask_merchant|apply_profile_patch|web_search|tool_calls|额度|模型调用|工具调用|必填|调用次数",
+        raw,
+    )
+    if block:
+        raw = raw[: block.start()]
+    claim = CLAIM.search(raw)
+    if claim:
+        raw = raw[: claim.start()]
+    # Wait for the end of a word that could begin a success claim. Don't buffer
+    # every later sentence just because an earlier line contained a common verb.
+    hold = re.search(
+        r"(?:已[^。！？，,\n]{0,28}|[记改写保补新录删添更移存确填加].{0,2}|[工调额余模])$", raw
+    )
+    return raw[: hold.start()] if hold else raw
 
 
 def unverified(text, initial):
@@ -146,27 +142,18 @@ def _reserve(db, sid, key):
     return True
 
 
-def site_name(text):
-    match = re.search(
-        r"(?:我们|我|旗下|自营|还有|运营|做了|有个|一个|一个叫|个)?(?:网站|平台|子品牌|官网)"
-        r"(?:的名字|名称|名)?(?:叫做|叫|是|为|[:：])+\s*[「“《]?"
-        r"([\w\u3400-\u9fff.-]{2,40})(?=[」”》\s，,、。；;！!]|$)", text
-    )
-    if match and not re.search(r"不|别搜|不要|竞品|同行|不是|[?？]", text):
-        return match[1]
-    return None
-
-
 async def lookup(db, sid, kind, query, city="", *, initial=False, site=None):
     s = db.read(sid)
     brand = view(s)["export"]["payload"]["name"]
     if site and kind == "web":
-        if not isinstance(site, str) or not re.fullmatch(r"[\w.-]{2,40}", site) or not any(
-            m["role"] == "user" and site in m["text"] for m in s["messages"]
+        if (
+            not isinstance(site, str)
+            or not re.fullmatch(r"[\w.-]{2,40}", site)
+            or not any(m["role"] == "user" and site in m["text"] for m in s["messages"])
         ):
             raise ValueError("请使用商家提过的网站名")
         brand = site
-        query = site + " 官网"
+        query = query or site + " 官网"
     if not brand or not isinstance(query, str) or brand.casefold() not in query.casefold():
         raise ValueError("检索须包含当前完整品牌名称")
     if not isinstance(city, str) or len(city) > 30:
@@ -192,6 +179,8 @@ async def lookup(db, sid, kind, query, city="", *, initial=False, site=None):
             message=("高德" if kind == "poi" else "网页") + "暂时无法查询，请稍后再试。",
         )
     result["seconds"] = round(monotonic() - t, 3)
+    if initial:
+        record("tool", result["seconds"])
     with db.edit(sid, "lookup", kind=kind, status=result["status"], seconds=result["seconds"]) as s:
         s["searches"].append(result)
         if result["status"] in ("error", "unavailable"):
@@ -210,7 +199,7 @@ async def initial_search(db, sid, name):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def _track(db, sid, usage, seconds, reply):
+def _track(db, sid, usage, seconds, reply, first_delta):
     tokens = dict(
         input=usage.get("prompt_tokens") or 0,
         output=usage.get("completion_tokens") or 0,
@@ -219,7 +208,9 @@ def _track(db, sid, usage, seconds, reply):
         or 0,
     )
     tools = [t["function"]["name"] for t in reply.get("tool_calls", [])]
-    with db.edit(sid, "model", tokens=tokens, seconds=round(seconds, 3), tools=tools) as s:
+    with db.edit(
+        sid, "model", tokens=tokens, seconds=round(seconds, 3), tools=tools, first_delta=first_delta
+    ) as s:
         for k, v in tokens.items():
             s["usage"][k] += v
 
@@ -258,7 +249,22 @@ def _finish(db, sid, reply):
     with db.edit(sid, "reply") as s:
         reply["text"] = merchant_text(reply["text"])
         answer = message("assistant", reply["text"].strip())
-        answer.update(reply, revision=s["profile"]["revision"])
+        answer.update(reply, revision=s["profile"]["revision"], reply_to=s["messages"][-1]["id"])
+        if answer.get("review"):
+            shown = set(answer["review"])
+            answer["review_items"] = [
+                {k: fact[k] for k in ("id", "field", "value", "scope")}
+                for fact in s["profile"]["facts"]
+                if fact["id"] in shown
+            ]
+        if answer.get("mode"):
+            active = s.setdefault("open_questions", {})
+            for mid, question in list(active.items()):
+                if question["text"] == answer["text"]:
+                    active.pop(mid)
+            active[answer["id"]] = {
+                k: answer.get(k) for k in ("id", "field", "topic", "text", "scope", "revision")
+            }
         s["messages"].append(answer)
     return view(s)
 
@@ -270,18 +276,8 @@ async def run(db, sid, user, initial):
             yield event
         user = {**user, "text": ""}  # The initial name isn't evidence for any additional fact.
     s = db.read(sid)
-    # Older conversations had no actionable review. Reuse their saved evidence on explicit resume.
-    resume = bool(
-        re.search(
-            r"继续.*(?:完善|采集|提问|补充|聊|问|收集)|恢复.*(?:采集|提问)|^继续[吧。！]*$", user["text"]
-        )
-    )
-    if resume and s["stopped"]:
-        with db.edit(sid, "resume") as s:
-            s["stopped"] = False
-    legacy = resume and not any("revision" in m for m in s["messages"] if m["role"] == "assistant")
     card = None
-    if initial or legacy:
+    if initial:
         s, card, fields = _opening(db, sid)
         if fields:
             yield "profile.updated", dict(session=view(s), changed_fields=fields)
@@ -299,71 +295,42 @@ async def run(db, sid, user, initial):
         yield "assistant.delta", {"text": card["text"]}
         yield "turn.completed", {"session": session}
         return
-    stop = not initial and bool(STOP.search(user["text"]))
-    summarize = not initial and bool(SUMMARY.fullmatch(user["text"]))
-    if stop or re.fullmatch(r"先这样|暂停(?:一下|采集|提问)?[吧。！]*", user["text"]):
-        stop = True
-        with db.edit(sid, "stop") as s:
-            s["stopped"] = True
-
     text, options, sent = "", [], ""
     ui = {}
     cfg = public_config()
     s = db.read(sid)
     ceiling = min(8, cfg["limits"]["turn"])
-    if stop and (
-        STOP.fullmatch(user["text"])
-        or user["text"].startswith(("先这样", "暂停"))
-        and len(user["text"]) <= 5
-    ):
-        text = summary(s)
-    elif not cfg["model_ready"]:
+    if not cfg["model_ready"]:
+        ui["interrupted"] = True
         text = "助手暂时无法连接，消息已保留。"
     elif not ceiling:
+        ui["interrupted"] = True
         text = "服务暂时繁忙，消息已保留，稍后可以继续聊天。"
     else:
-        site = None if initial or s["stopped"] else site_name(user["text"])
-        missing_site = False
-        if site and not any(r["query"] == site + " 官网" and r["status"] in ("success", "empty")
-                            for r in s["searches"] if r["kind"] == "web"):
-            yield "status", {"message": f"正在查找「{site}」的公开介绍…"}
-            try:
-                result = await lookup(db, sid, "web", site + " 官网", site=site)
-                yield "search.completed", {"search": result}
-                missing_site = not result["sources"]
-                s = db.read(sid)
-            except ValueError:
-                missing_site = True
         messages = prompt.context(s, initial, ceiling)
-        if missing_site:
-            messages.append({
-                "role": "system",
-                "content": "新网站尚无可靠检索结果。处理本轮明确事实后，优先询问网址或首页名称，允许直接回答。不要仅凭名称猜服务或重复搜索。",
-            })
         seen = s["profile"]["revision"]
         changed_any = bool(user.get("applied"))
-        pending_before = set(interactions.pending_ids(s)) if not card else set()
+
         rejected = []
-        retried = False
+
         card = None
         for step in range(ceiling):
             left = ceiling - step
             if not _reserve(db, sid, "model"):
+                ui["interrupted"] = True
                 text = "助手暂时繁忙，消息已保留，稍后可以继续聊天。"
                 break
             progress = "正在核对资料…" if initial else "正在理解你的回答…"
             if step:
-                progress = "正在根据最新档案整理下一问…" if changed_any else "正在核对回答中的细节…"
+                progress = "正在根据最新档案回复…" if changed_any else "正在核对回答中的细节…"
             yield "status", {"message": progress}
             state = db.read(sid)
             if seen != state["profile"]["revision"]:
                 seen = state["profile"]["revision"]
                 messages = prompt.context(state, initial, left)
+            if sum(len(encode(m)) for m in messages) > 60000:
+                messages = prompt.context(state, initial, left)
             active_tools = [*prompt.TOOLS, prompt.ASK]
-            if missing_site:
-                active_tools = [t for t in active_tools if t["function"]["name"] != "web_search"]
-            if user.get("action") == "address" and user.get("applied"):
-                active_tools = [t for t in active_tools if t["function"]["name"] != "apply_profile_patch"]
             if left == 1:
                 messages.append(
                     {
@@ -372,17 +339,30 @@ async def run(db, sid, user, initial):
                     }
                 )
             raw = ""
+            first_delta = None
             started = monotonic()
             try:
                 async for kind, data in model.stream(messages, active_tools):
                     if kind == "reply":
                         reply, usage = data
-                        _track(db, sid, usage, monotonic() - started, reply)
+                        record("model", monotonic() - started, first_delta)
+                        _track(db, sid, usage, monotonic() - started, reply, first_delta)
                         break
                     raw += data
+                    visible = safe_prefix(raw)
+                    if (
+                        visible.startswith(sent)
+                        and len(visible) > len(sent)
+                        and merchant_text(visible) == visible.strip()
+                    ):
+                        if first_delta is None:
+                            first_delta = round(monotonic() - started, 3)
+                        yield "assistant.delta", {"text": visible[len(sent) :]}
+                        sent = visible
                 else:
                     raise model.ModelError("未收到完整模型响应。")
             except (model.ModelError, httpx.HTTPError, ValueError, KeyError, TypeError, IndexError) as exc:
+                record("model", monotonic() - started, first_delta)
                 status = getattr(exc, "status", None)
                 why = {
                     402: "对话服务余额不足，需由服务管理员充值后才能继续。回答已保留在聊天记录里，你可以直接编辑左侧档案。",
@@ -390,16 +370,16 @@ async def run(db, sid, user, initial):
                     403: "对话服务拒绝访问，请联系管理员检查权限。回答已保留。",
                     429: "对话服务正在限流，回答已保留，稍后可以继续。",
                 }.get(status, "这条消息已保留，刚才没能生成完整回复。你可以继续补充或提问。")
-                if status is None and changed_any and not rejected and not user.get("supplement"):
-                    why = "刚才确认的资料已收好，还有什么想补充或调整的吗？"
-                elif status is None and isinstance(exc, model.ModelError):
-                    why = "刚才的回复没能生成完整。你的原话已保留，可以接着聊。"
-                if changed_any and status:
+                if changed_any:
                     why = "本轮已更新部分资料。" + why
                 ui = {"interrupted": True}
-                text = why
+                text = (sent + "\n" if sent else "") + why
                 with db.edit(
-                    sid, "model.error", message=why, error_type=type(exc).__name__, status=status,
+                    sid,
+                    "model.error",
+                    message=why,
+                    error_type=type(exc).__name__,
+                    status=status,
                     seconds=round(monotonic() - started, 2),
                     reason=str(exc)[:100] if isinstance(exc, model.ModelError) else None,
                 ):
@@ -409,8 +389,11 @@ async def run(db, sid, user, initial):
             s = db.read(sid)
             if s["profile"]["revision"] != seen:
                 # A human edited while we were waiting for the model. Never replay the old write intent.
-                if sent or left == 1:
-                    text = sent + "\n已保留你的手动修改，请以最新档案为准。"
+                if sent:
+                    yield "assistant.reset", {}
+                    sent = ""
+                if left == 1:
+                    text = "刚刚已按你的手动修改更新档案。"
                     break
                 seen = s["profile"]["revision"]
                 messages = prompt.context(s, initial, left - 1)
@@ -422,154 +405,120 @@ async def run(db, sid, user, initial):
             calls = reply.get("tool_calls") or []
 
             if not calls:
-                text, options = parse_reply(reply.get("content") or "")
-                if (
-                    not initial
-                    and user.get("action") in ("confirm", "address", "select")
-                    and changed_any
-                    and not text
+                text = (reply.get("content") or "").strip()
+                text = re.sub(
+                    r"<(?:think|analysis)>.*?(?:</(?:think|analysis)>|$)", "", text, flags=re.S
+                ).strip()
+                if re.match(r"^(?:```json)?\s*\{", text) and re.search(
+                    r'"(?:tool_calls|function|arguments|operations|expected_revision)"', text
                 ):
-                    text = "已保存你确认的资料。"
-
-                if s["stopped"] and not summarize and "？" in text:
+                    text = "刚才没能生成完整答复，输入已保留。可以继续聊。"
+                    ui = {"interrupted": True}
+                if (
+                    unverified(text, initial)
+                    and (not changed_any or rejected)
+                    and user.get("action") != "manual"
+                ):
                     text = (
-                        text.split("？")[0].rsplit("。", 1)[0] + "。"
-                        if "。" in text.split("？")[0]
-                        else "采集已暂停，随时可以继续维护资料。"
+                        clarification(rejected, user, s)
+                        if rejected
+                        else "这次没有改动档案。你想调整哪一条？"
                     )
-                    options = []
-                unproven = unverified(text, initial) and not changed_any
-                address = interactions.is_address(text) or bool(
-                    re.search(r"(?:路|街|巷|区).{1,35}(?:号|楼|店)", text)
-                    and re.search("点击|选择|勾选|点选", text)
-                )
-                invalid_question = not address and (
-                    bool(
-                        re.search(
-                            r"请.{0,6}(?:点击|点选|选择|勾选)|[点勾]选|按下方|点击下方|下列选项|以下选项|下面选项",
-                            text,
-                        )
-                    )
-                    or (not summarize and bool(re.search(r"[？?]|请.{0,6}(?:补充|填写)", text)))
-                    or bool(options)
-                )
-                if address:
-                    text, options, ui = (
-                        "请核对实际经营地址。不同来源或日期的记录可能有变化，请以当前经营地点为准。",
-                        [],
-                        {"mode": "address"},
-                    )
-                if (
-                    invalid_question
-                    and not options
-                    and not re.search("请.{0,6}(?:点击|点选|选择|勾选)|[点勾]选|按下方|选项", text)
-                    and (
-                        s["stopped"]
-                        or re.search(r"[?？]|为什么|怎么理解|帮我|解释|举例|如何|不懂", user["text"])
-                    )
-                ):
-                    invalid_question = False
-                if invalid_question and left > 1 and not retried:
-                    retried = True
-                    messages.append(
-                        {
-                            "role": "system",
-                            "content": "上条采集问题缺少可操作选项。请调用 ask_merchant 提供具体可选答案。若是答疑或汇总可直接陈述。",
-                        }
-                    )
-                    text, options = "", []
-                    continue
-                if invalid_question:
-                    text, options = "目前了解的内容已整理好，还有什么想补充或修改的吗？", []
-                    ui = {}
-                    break
-                remaining_topics = prompt.coverage(s)["basics"]
-                collecting = (
-                    initial
-                    or user.get("action")
-                    in ("select", "custom", "confirm", "address", "skip", "na", "private")
-                    or changed_any
-                )
-                early_close = bool(
-                    remaining_topics
-                    and collecting
-                    and not s["stopped"]
-                    and not summarize
-                    and not options
-                    and not ui
-                    and not re.search(
-                        r"不知道|不清楚|不确定|别问|不用问|不要问|只改|只需要|帮我|先这样|先到这",
-                        user["text"],
-                    )
-                    and not re.search(
-                        r"具体是指|我理解|没关系|指的是|能理解|不太确定|是什么意思|冲突|想确认|不清楚", text
-                    )
-                )
-                if (unproven or early_close) and left > 1 and not retried:
-                    retried = True
-                    messages.append(
-                        {
-                            "role": "system",
-                            "content": "根据真实写入情况自然回应。若正在采集且仍有可了解的基础信息，请调用 ask_merchant 选一个具体问题衔接，无需商家点击继续。答疑、整理或暂停可直接答复。",
-                        }
-                    )
-                    text, options = "", []
-                    continue
-                if unproven:
-                    text, options = "我保留了原来的资料。你可以直接告诉我想改哪一句。", []
-                if options:
-                    ui = {"mode": "single", "topic": text}
                 break
 
+            intro_text = reply.get("content") or ""
+            reply = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": c.get("id") or uid(),
+                        "type": "function",
+                        "function": {
+                            "name": c["function"]["name"],
+                            "arguments": c["function"].get("arguments") or "{}",
+                        },
+                    }
+                    for c in calls
+                ],
+            }
+            calls = reply["tool_calls"]
+            if sent:
+                # A tool supersedes a draft. No arguments or discarded prose are part of the final answer.
+                yield "assistant.reset", {}
+                sent = ""
             messages.append(reply)
+            trace_start = len(messages) - 1
             # Handle a combined write and follow-up only after the write succeeds.
-            if len(calls) == 2 and {c["function"]["name"] for c in calls} == {"apply_profile_patch", "ask_merchant"}:
-                calls = sorted(calls, key=lambda c: c["function"]["name"])
+            if len(calls) > 1:
+                calls = sorted(
+                    calls, key=lambda c: c["function"]["name"] in ("ask_merchant", "review_candidates")
+                )
+            write_ok = True
             for call in calls:
                 fn = call["function"]["name"]
-                args = {}
+                tool_start = monotonic()
                 try:
                     args = json.loads(call["function"]["arguments"] or "{}")
                     if not isinstance(args, dict):
                         raise ValueError("请使用对象参数")
+                    if fn in ("ask_merchant", "review_candidates") and call is not calls[-1]:
+                        raise ValueError("交互卡须作为最后一个工具调用，一轮只展示一张")
                     if fn == "ask_merchant":
-                        if s["stopped"]:
-                            raise ValueError("已暂停提问，请处理完请求后自然回复")
-
-                        if len(calls) != 1 and not (
-                            len(calls) == 2 and calls[0]["function"]["name"] == "apply_profile_patch"
-                            and changed_any and not rejected and not interactions.pending_ids(s)
+                        if len(calls) > 1 and (
+                            not write_ok
+                            or any(t["function"]["name"] in ("web_search", "search_poi") for t in calls)
                         ):
-                            raise ValueError("请先完成资料更新，再根据最新档案单独提问")
-                        if args.get("field") == "company_address" or interactions.is_address(
-                            str(args.get("question", ""))
-                        ):
-                            ui = {"mode": "address"}
-                            text = (
-                                "请核对实际经营地址。不同来源或日期的记录可能有变化，请以当前经营地点为准。"
+                            raise ValueError("写入未完成，请先核对真实工具结果")
+                        if args.get("field") == "company_address":
+                            text = args.get("question")
+                            if not isinstance(text, str) or not text.strip() or len(text) > 400:
+                                raise ValueError("请提供需要核对的经营地址问题")
+                            ui = {"mode": "address", "field": "company_address"}
+                        else:
+                            ui = interactions.question(args, s)
+                            text, options = ui.pop("text"), ui.pop("options")
+                        if (
+                            intro_text
+                            and not unverified(intro_text, initial)
+                            and not re.search(
+                                r"<|[{}]|(?:ask_merchant|apply_profile_patch|tool_calls|web_search)",
+                                intro_text,
                             )
-                            break
-                        ui = interactions.question(args, s)
-                        text = (
-                            ui.pop("text")
-                            + {"single": "（单选）", "multi": "（可多选）", "free": ""}[ui["mode"]]
-                        )
-                        options = ui.pop("options")
-                        break
-                    if fn == "set_collection":
+                        ):
+                            intro = merchant_text(intro_text).strip()
+                            if intro and intro not in text:
+                                text = intro + "\n" + text
+                        result = dict(displayed=True, question=text)
+                    elif fn == "mark_topic":
+                        with db.edit(sid, "topic") as s:
+                            result = interactions.mark_topic(s, args.get("message_id"), args.get("status"))
+                    elif fn == "set_collection":
                         if type(args.get("paused")) != bool:
                             raise ValueError("须指定暂停状态")
                         with db.edit(sid, "collection") as s:
                             s["stopped"] = args["paused"]
                         result = prompt.current(s)
                     elif fn == "review_candidates":
-                        if len(calls) != 1 or not isinstance(args.get("ids"), list):
+                        if not isinstance(args.get("ids"), list) or not all(
+                            isinstance(q, str) for q in args["ids"]
+                        ):
                             raise ValueError("请单独调用并提供候选 ID")
+                        if user.get("action") == "later" and set(args["ids"]) & set(
+                            s.get("deferred_reviews", [])
+                        ):
+                            raise ValueError("用户本轮已选择稍后核对，候选仍保留，请先处理当前意图")
+                        if not set(args["ids"]) <= set(interactions.pending_ids(s)):
+                            raise ValueError("候选已变更，请以最新档案为准")
                         card = interactions.offer(s, args["ids"])
                         if not card:
                             raise ValueError("没有这些待核对项")
-                        text = args.get("text") or card["text"]
-                        break
+                        text = (
+                            args.get("text")
+                            if isinstance(args.get("text"), str) and args["text"].strip()
+                            else card["text"]
+                        )
+                        result = dict(displayed=card["review"])
                     elif fn == "get_brand_profile":
                         s = db.read(sid)
                         result = prompt.current(s)
@@ -583,22 +532,29 @@ async def run(db, sid, user, initial):
                         if fields:
                             changed_any = True
                             yield "profile.updated", dict(session=view(s), changed_fields=fields)
+                        write_ok = bool(fields) and not errors
                         if fields:
                             rejected.clear()
                         rejected.extend(e["reason"] for e in errors)
                         followup = args.get("next_question")
-                        if (isinstance(followup, dict) and len(calls) == 1 and fields and not errors
-                                and not interactions.pending_ids(s) and not s["stopped"] and not summarize
-                                and not interactions.is_address(str(followup.get("question", "")))):
+                        if (
+                            isinstance(followup, dict)
+                            and len(calls) == 1
+                            and fields
+                            and not errors
+                            and not rejected
+                        ):
                             try:
                                 ui = interactions.question(followup, s)
                             except ValueError as exc:
                                 errors.append({"reason": str(exc)})
                             else:
-                                text = ui.pop("text")
-                                options = ui.pop("options")
-                                break
+                                text, options = ui.pop("text"), ui.pop("options")
+                                if followup.get("field") == "company_address":
+                                    options, ui = [], {"mode": "address", "field": "company_address"}
                         result = dict(changed=fields, errors=errors, latest=prompt.current(s))
+                        if text:
+                            result["displayed"] = text
                     elif fn in ("web_search", "search_poi") and left > 1:
                         kind = "web" if fn == "web_search" else "poi"
                         yield (
@@ -619,18 +575,7 @@ async def run(db, sid, user, initial):
                         raise ValueError("该工具不可用，请基于当前档案收尾")
                 except (ValueError, KeyError, TypeError) as exc:
                     why = str(exc) if isinstance(exc, ValueError) else "工具参数格式不正确"
-                    if fn == "ask_merchant":
-                        if retried or left <= 1:
-                            question = args.get("question") if isinstance(args, dict) else None
-                            if (isinstance(question, str) and "？" in question and len(question) < 150
-                                    and not re.search(r"点击|选项|点选|单选|多选|勾选|改写|整理成|改成|说法|是否一致", question)
-                                    and not rejected):
-                                text = question
-                            else:
-                                text = "目前了解的内容已整理好，还有什么想补充或修改的吗？"
-                            ui = {}
-                            break
-                        retried = True
+                    write_ok = False
                     if fn == "apply_profile_patch":
                         rejected.append(why)
                     with db.edit(sid, "tool.rejected", tool=fn, reason=why) as s:
@@ -638,48 +583,48 @@ async def run(db, sid, user, initial):
                     seen = s["profile"]["revision"]
                     result = dict(error=why, latest=prompt.current(s))
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": encode(result)})
+                record("tool", monotonic() - tool_start)
+                with db.edit(sid, "tool", name=fn, seconds=round(monotonic() - tool_start, 3)) as live:
+                    if call is calls[-1]:
+                        history = live.setdefault("tool_history", {})
+                        records = history.setdefault(user["id"], [])
+                        records.append(reply)
+                        for item in messages[trace_start + 1 :]:
+                            compact = json.loads(item["content"])
+                            if isinstance(compact, dict):
+                                compact = {k: v for k, v in compact.items() if k not in ("latest", "facts")}
+                                if isinstance(compact.get("sources"), list):
+                                    compact["sources"] = [
+                                        {k: row[k] for k in ("id", "title", "url") if k in row}
+                                        for row in compact["sources"][:5]
+                                    ]
+                            if isinstance(compact, dict) and not compact:
+                                compact = {"read": True}
+                            content = encode(compact)
+                            if len(content) > 2400:
+                                content = encode({"summary": content[:2000], "truncated": True})
+                            records.append({**item, "content": content})
             if text:
                 break
 
         s = db.read(sid)
-        new = set(interactions.pending_ids(s)) - pending_before
-        if not card and new and not ui.get("mode"):
-            card = interactions.offer(s, new, first=initial)
         if card:
             text = card["text"] if ui.get("mode") or not text else text
-            ui = {"review": card["review"], **({"interrupted": True} if ui.get("interrupted") else {})}
+            ui = {"review": card["review"]}
             options = []
         if rejected and not card and not changed_any and not ui.get("mode") and not ui.get("interrupted"):
             if not text or unverified(text, initial):
                 text = clarification(rejected, user, s)
 
-        if (missing_site and site and not card and not ui.get("interrupted") and not rejected
-                and not s["stopped"] and not summarize and not re.search("网址|域名|链接|首页", text)
-                and not re.search("总结|修改|删除|怎么|为什么|[?？]", user["text"])):
-            text = f"我还没查到能核实「{site}」的网页。方便发一下网址或首页上的完整名称吗？"
-            options, ui = [], {"mode": "free"}
-        if not text and changed_any:
-            text = "刚才的修改已保存。还有什么想补充或修改的吗？"
+        if not text and changed_any and not rejected:
+            text = "刚才的修改已保存。"
         if not text:
-            text = "这条消息我还没理解完整。你可以说说想改哪处，或者直接问我。"
-            ui = {}
-    s = db.read(sid)
-    if initial:
-        note = _search_note(s)
-        if not note and not ui.get("review"):
-            note = "查到了一些公开信息，还不能确定是否属于这家品牌。"
-        text = note + text
-    if view(s)["export"]["compatible"] and not s.get("notified") and not s["stopped"]:
-        with db.edit(sid, "compatible") as s:
-            s["notified"] = True
-        if not ui.get("mode"):
-            text += "\n资料可以导出了。"
-    if ui.get("mode") in ("single", "multi") and (
-        not options or not all(merchant_text(o) == o for o in options)
-    ):
-        options = [o for o in options if merchant_text(o) == o]
+            text = "本轮还没处理完，你的消息已保留，可以继续聊。"
+            ui = {"interrupted": True}
+    if ui.get("mode") in ("single", "multi"):
+        options = [opt for opt in options if merchant_text(opt) == opt]
         if not options:
-            text, ui = "目前了解的内容已整理好，还有什么想补充或修改的吗？", {}
+            ui["mode"] = "free"
     if ui.get("mode") in ("single", "multi"):
         text = re.sub(r"（(?:可多选|多选|单选)）", "", text).strip() + (
             "（可多选）" if ui["mode"] == "multi" else "（单选）"
@@ -688,6 +633,9 @@ async def run(db, sid, user, initial):
         ui["topic"] = ui.get("topic") or text
     text = merchant_text(text)
     session = _finish(db, sid, dict(text=text.strip(), options=options, **ui))
-    for pos in range(0, len(text), 30):
-        yield "assistant.delta", {"text": text[pos : pos + 30]}
+    if sent and not text.startswith(sent):
+        yield "assistant.reset", {}
+        sent = ""
+    if text.startswith(sent) and text[len(sent) :]:
+        yield "assistant.delta", {"text": text[len(sent) :]}
     yield "turn.completed", {"session": session}
