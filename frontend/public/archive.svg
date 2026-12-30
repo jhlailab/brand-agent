@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 204" fill="none">
+  <defs>
+    <linearGradient id="back" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#b9acff"/><stop offset=".48" stop-color="#816bfb"/><stop offset="1" stop-color="#5444e3"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0.5" y2="1">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#dbd6ff"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2=".95" y2=".75">
+      <stop stop-color="#ddd7ff"/><stop offset=".55" stop-color="#a595ff"/><stop offset="1" stop-color="#8068fb"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2=".6" y2="1">
+      <stop stop-color="white" stop-opacity=".85"/><stop offset="1" stop-color="#eae6ff" stop-opacity=".7"/>
+    </linearGradient>
+    <linearGradient id="rim" x1=".2" y1="0" x2=".5" y2="1">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#9d8feb"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" x2=".2" y1="0" y2="1">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="white" stop-opacity=".18"/>
+    </linearGradient>
+    <radialGradient id="shadow">
+      <stop stop-color="#5a46d4" stop-opacity=".28"/><stop offset="1" stop-color="#8563fa" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="blur" x="-60%" y="-90%" width="220%" height="290%"><feGaussianBlur stdDeviation="3"/></filter>
+    <path id="star" d="M0 -12C1.5 -4 4 -1.5 12 0C4 1.5 1.5 4 0 12C-1.5 4 -4 1.5 -12 0C-4 -1.5 -1.5 -4 0 -12Z"/>
+  </defs>
+  <g stroke="#c7c1ed" stroke-dasharray="3 5">
+    <ellipse cx="176" cy="104" rx="151" ry="38" transform="rotate(-16 176 104)"/>
+    <path d="M40 77C65 53 131 68 191 99c66 34 95 43 112 39"/>
+  </g>
+  <ellipse cx="185" cy="177" rx="95" ry="17" fill="url(#shadow)"/>
+  <g transform="rotate(-8 173 110)">
+    <path d="M96 68a13 13 0 0 1 13-13h36c11 0 12 12 22 12h72c8 0 13 7 13 15v73a13 13 0 0 1-13 13H109a13 13 0 0 1-13-13Z" fill="url(#back)" stroke="#8977ec"/>
+    <rect x="110" y="46" width="115" height="100" rx="10" transform="rotate(-7 110 46)" fill="#eceaff" stroke="#cbc4f9"/>
+    <g transform="rotate(13 174 80)">
+      <rect x="117" y="30" width="116" height="110" rx="11" fill="#6b4bd1" fill-opacity=".29" filter="url(#blur)"/>
+      <rect x="117" y="27" width="116" height="110" rx="11" fill="url(#paper)" stroke="#d1ccfc"/>
+      <rect x="118" y="28" width="114" height="108" rx="10" stroke="white"/>
+      <rect x="131" y="42" width="25" height="25" rx="7" fill="#856ff6"/>
+      <path d="m138 54 5.5-3 5.5 3-5.5 3zM138 57l5.5 3 5.5-3" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M167 50h32M167 59h47M134 79h84M134 89h62" stroke="#cdc6fa" stroke-width="5.6" stroke-linecap="round"/>
+    </g>
+    <path d="M101 90q-1-12 12-12h43c11 0 14 12 24 12h71q13 0 11 13l-6 54q-1 12-14 12H114q-10 0-11-12Z" fill="#5843cc" fill-opacity=".2" filter="url(#blur)"/>
+    <path d="M100 91q-1-12 12-12h43c11 0 14 12 24 12h71q13 0 11 13l-6 54q-1 12-14 12H113q-10 0-11-12Z" fill="url(#front)" stroke="#8976e9"/>
+    <path d="M101 91q-1-11 11-11h43c11 0 14 12 24 12h71q12 0 10 12l-6 54q-1 11-13 11H113q-9 0-10-11Z" stroke="url(#edge)" stroke-width="1.7"/>
+    <path d="M103 153c35 0 102-10 156-52l-5 56q-1 12-13 12H113q-9 0-10-11Z" fill="white" fill-opacity=".11"/>
+    <use href="#star" transform="translate(178 127) scale(1.48)" fill="white"/>
+    <use href="#star" transform="translate(193 111) scale(.54)" fill="white"/>
+  </g>
+  <g transform="rotate(-7 242 125)">
+    <path d="m261 139 24 24" stroke="#4b36bb" stroke-opacity=".3" stroke-width="12" stroke-linecap="round" filter="url(#blur)"/>
+    <path d="m258 134 14 14" stroke="#7264cc" stroke-width="6"/>
+    <path d="m269 145 16 16" stroke="#4a3ab2" stroke-width="12" stroke-linecap="round"/>
+    <path d="m269 144 16 16" stroke="url(#back)" stroke-width="10" stroke-linecap="round"/>
+    <circle cx="241" cy="117" r="27" fill="#7260d5" opacity=".3" filter="url(#blur)"/>
+    <circle cx="241" cy="115" r="27" fill="url(#glass)" stroke="#8f7cf4" stroke-width="6"/>
+    <circle cx="241" cy="114" r="27" stroke="url(#rim)" stroke-width="4.5"/>
+    <path d="M224 110q2-9 12-12" stroke="white" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <use href="#star" transform="translate(276 45) scale(1.15)" fill="#ffa54c"/>
+  <use href="#star" transform="translate(291 32) scale(.55)" fill="#ffbf6b"/>
+  <use href="#star" transform="translate(72 122) scale(.85)" fill="#9d8cf5"/>
+  <circle cx="83" cy="47" r="4" fill="#bba9fa"/>
+  <circle cx="54" cy="166" r="3" fill="#fea136"/>
+  <circle cx="316" cy="94" r="4" fill="#a296f9"/>
+</svg>

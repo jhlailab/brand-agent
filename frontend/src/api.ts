@@ -1,0 +1,189 @@
+export const labels = {
+  name: '公司名称', industry: '所属行业', company_address: '公司地址',
+  main_products: '主营产品', brand_features: '品牌特点', feature_details: '特点详情',
+  average_order_value: '客单价', target_customers: '客户类型', brand_positioning: '品牌定位',
+}
+export type Field = keyof typeof labels
+export const fields = Object.keys(labels) as Field[]
+export const single: Field[] = ['name', 'industry', 'company_address', 'average_order_value']
+export const limits = {
+  name: 100, industry: 100, company_address: 200, main_products: 500, brand_features: 1000,
+  feature_details: 3000, average_order_value: 100, target_customers: 500, brand_positioning: 200,
+}
+export interface Fact {
+  id: string
+  field: Field
+  value: string
+  scope: string | null
+  status: 'pending' | 'confirmed'
+  source: 'user' | 'manual' | 'web' | 'poi' | 'derived'
+  sensitive: boolean
+  evidence: {
+    message_id?: string
+    quote?: string
+    source_id?: string
+    title?: string
+    url?: string
+    depends_on?: string[]
+  }
+  updated_at: string
+}
+export interface Operation {
+  op: 'add' | 'edit' | 'delete' | 'confirm' | 'reject' | 'no_address'
+  id?: string
+  field?: Field
+  value?: string
+  scope?: string | null
+}
+export type Patch = (operations: Operation[], revision: number) => Promise<void>
+export interface Message {
+  id: string
+  role: 'user' | 'assistant'
+  text: string
+  options?: string[]
+  mode?: 'single' | 'multi' | 'free'
+  revision?: number
+  review?: string[]
+  at: string
+}
+export interface ReplyAction {
+  message_id: string
+  expected_revision: number
+  kind: 'confirm' | 'reject' | 'select' | 'skip' | 'none'
+  fact_ids?: string[]
+  indices?: number[]
+}
+export type ReplyIntent = Omit<ReplyAction, 'message_id' | 'expected_revision'>
+export interface Source {
+  id: string
+  kind: 'poi' | 'web'
+  title: string
+  url: string
+  content: string
+  has_body?: boolean
+  snippet?: string
+  subject: string
+  at: string
+  poi_id?: string
+  address?: string
+  city?: string
+  category?: string
+}
+export interface Search {
+  kind: 'poi' | 'web'
+  query: string
+  city?: string
+  provider: string
+  status: 'success' | 'empty' | 'unavailable' | 'error'
+  message: string
+  sources: Source[]
+}
+export interface ExportData {
+  payload: Record<Field, string>
+  compatible: boolean
+  missing_required: Field[]
+  issues: string[]
+}
+export interface Summary {
+  id: string
+  name: string
+  updated_at: string
+  compatible: boolean
+}
+interface Usage { model: number, web: number, poi: number }
+export interface Config {
+  model: string
+  model_ready: boolean
+  web: string
+  web_ready: boolean
+  poi_ready: boolean
+  limits: Usage
+}
+export interface Session {
+  id: string
+  name: string
+  updated_at: string
+  revision: number
+  no_address: boolean
+  facts: Fact[]
+  messages: Message[]
+  searches: Search[]
+  usage: Usage
+  export: ExportData
+}
+export const sourceLabels = {
+  user: '你的原话', manual: '手动填写', web: '网页', poi: '高德地图', derived: '助手归纳',
+}
+export function localTime(iso: string) {
+  const date = new Date(iso)
+  return isNaN(date.getTime()) ? '' : date.toLocaleString('zh-CN', {
+    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+  })
+}
+export function externalUrl(url?: string) {
+  if (!url) return
+  try {
+    const target = new URL(url)
+    if (['https:', 'http:'].includes(target.protocol)) return target.href
+  } catch { /* 链接无效时仅展示来源文字 */ }
+}
+
+export class ApiError extends Error {
+  constructor(message: string, public status: number) {
+    super(message)
+  }
+}
+export function errorText(error: unknown) {
+  if (error instanceof ApiError) return error.message
+  return '连接中断，请检查本地服务，重新打开档案查看已保存的内容。'
+}
+async function request(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST', signal?: AbortSignal) {
+  const response = await fetch('/api' + path, {
+    method, signal, cache: 'no-store',
+    ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  })
+  if (!response.ok) {
+    const result = await response.json().catch(() => null)
+    throw new ApiError(typeof result?.detail === 'string' ? result.detail : '请求失败，请检查输入后再试。', response.status)
+  }
+  return response
+}
+export async function api<T>(path: string, body?: unknown, method?: string): Promise<T> {
+  const response = await request(path, body, method)
+  return await response.json()
+}
+export type StreamEvent =
+  | { type: 'status' | 'error', data: { message: string } }
+  | { type: 'search.completed', data: { search: Search } }
+  | { type: 'profile.updated', data: { session: Session, changed_fields: Field[] } }
+  | { type: 'assistant.delta', data: { text: string } }
+  | { type: 'turn.completed', data: { session: Session } }
+
+export async function stream(id: string, text: string, signal: AbortSignal,
+  receive: (event: StreamEvent) => void, action?: ReplyAction) {
+  const body = action ? { text, action } : text ? { text } : { text, initial: true }
+  const response = await request('/sessions/' + id + '/messages', body, 'POST', signal)
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ''
+  let completed = false
+  try {
+    for (;;) {
+      const { value = '', done } = await reader.read()
+      buffer += value
+      const events = buffer.split(/\r?\n\r?\n/)
+      buffer = events.pop() ?? ''
+      for (const raw of events) {
+        const lines = raw.split(/\r?\n/)
+        const type = lines.find(s => s.startsWith('event:'))?.slice(6).trim()
+        const data = lines.filter(s => s.startsWith('data:')).map(s => s.slice(5)).join('\n')
+        if (!type || !data) continue
+        receive({ type, data: JSON.parse(data) } as StreamEvent)
+        if (type === 'turn.completed' || type === 'error') completed = true
+      }
+      if (done) break
+    }
+    if (!completed) throw new Error('incomplete')
+  } finally {
+    reader.releaseLock()
+  }
+}

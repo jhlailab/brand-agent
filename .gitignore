@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+.venv/
+.pytest_cache/
+__pycache__/
+*.pyc
+data/
+work/
+node_modules/
+dist/
+*.tsbuildinfo
+*.log
+.idea/
+.vscode/
+.ruff_cache/
