@@ -1,4 +1,5 @@
 """Small local snapshots. Never hold a SQLite transaction across a network await."""
+
 import json
 import sqlite3
 from contextlib import closing, contextmanager
@@ -33,6 +34,8 @@ def view(state):
         **{k: p[k] for k in ("revision", "facts", "no_address")},
         "name": result["payload"]["name"] or "未命名品牌",
         "export": result,
+        "paused": state.get("stopped", False),
+        "extra": state.get("extra", {}),
     }
 
 
@@ -62,13 +65,22 @@ class Store:
             ]
 
     def create(self, name):
-        s = dict(id=uid(), profile=profile.new_profile(name), updated_at=now(),
-                 messages=[message("user", name)], searches=[], started=False,
-                 usage=dict(model=0, web=0, poi=0, input=0, cached=0, output=0),
-                 optional_asked=False, stopped=False)
+        s = dict(
+            id=uid(),
+            profile=profile.new_profile(name),
+            updated_at=now(),
+            messages=[message("user", name)],
+            searches=[],
+            started=False,
+            usage=dict(model=0, web=0, poi=0, input=0, cached=0, output=0),
+            optional_asked=False,
+            stopped=False,
+        )
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("INSERT INTO sessions VALUES (?,?,?,?,?)",
-                       (s["id"], s["updated_at"], name, False, encode(s)))
+            db.execute(
+                "INSERT INTO sessions VALUES (?,?,?,?,?)",
+                (s["id"], s["updated_at"], name, False, encode(s)),
+            )
         return view(s)
 
     @staticmethod
@@ -91,17 +103,24 @@ class Store:
             yield s
             s["updated_at"] = now()
             data = view(s)
-            db.execute("UPDATE sessions SET updated_at=?,name=?,compatible=?,body=? WHERE id=?",
-                       (s["updated_at"], data["name"], data["export"]["compatible"], encode(s), sid))
+            db.execute(
+                "UPDATE sessions SET updated_at=?,name=?,compatible=?,body=? WHERE id=?",
+                (s["updated_at"], data["name"], data["export"]["compatible"], encode(s), sid),
+            )
             detail["revision"] = data["revision"]
             if before != data["revision"]:
                 detail["facts"] = data["facts"]
                 detail["no_address"] = data["no_address"]
-            db.execute("INSERT INTO actions (session_id,at,event,detail) VALUES (?,?,?,?)",
-                       (sid, s["updated_at"], event, encode(detail)))
+            db.execute(
+                "INSERT INTO actions (session_id,at,event,detail) VALUES (?,?,?,?)",
+                (sid, s["updated_at"], event, encode(detail)),
+            )
 
     def log(self, sid):
         with closing(sqlite3.connect(self.path)) as db:
-            return [dict(at=t, event=e, **json.loads(d)) for t, e, d in db.execute(
-                "SELECT at,event,detail FROM actions WHERE session_id=? ORDER BY seq", (sid,)
-            )]
+            return [
+                dict(at=t, event=e, **json.loads(d))
+                for t, e, d in db.execute(
+                    "SELECT at,event,detail FROM actions WHERE session_id=? ORDER BY seq", (sid,)
+                )
+            ]

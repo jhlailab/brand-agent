@@ -25,15 +25,28 @@ class New(Input):
 
 
 class Action(Input):
-    kind: Literal["confirm", "reject", "select", "skip", "none"]
+    kind: Literal[
+        "confirm",
+        "reject",
+        "select",
+        "skip",
+        "none",
+        "private",
+        "na",
+        "custom",
+        "edit",
+        "extend",
+        "later",
+        "retry",
+    ]
     expected_revision: int = Field(strict=True, ge=1)
     message_id: str = Field(min_length=1, max_length=64)
     fact_ids: list[str] = Field(default_factory=list, max_length=40)
-    indices: list[StrictInt] = Field(default_factory=list, max_length=6)
+    indices: list[StrictInt] = Field(default_factory=list, max_length=16)
 
 
 class Turn(Input):
-    text: str = Field(default="", max_length=6000)
+    text: str = Field(default="", max_length=16000)
     initial: bool = False
     action: Action | None = None
 
@@ -95,7 +108,19 @@ def create_app(path: Path | None = None):
     @app.patch("/api/sessions/{sid}/profile")
     async def manual(sid: str, body: Edit):
         with store.edit(sid, "manual") as s:
-            profile.apply(s["profile"], body.operations, body.expected_revision)
+            p = s["profile"]
+            before = {f["id"]: (f["field"], f["value"], f["scope"], f["status"]) for f in p["facts"]}
+            profile.apply(p, body.operations, body.expected_revision)
+            after = {f["id"]: (f["field"], f["value"], f["scope"], f["status"]) for f in p["facts"]}
+            s.setdefault("edits", []).append(
+                dict(
+                    revision=p["revision"],
+                    old=[v for k, v in before.items() if k not in after],
+                    new=[v for k, v in after.items() if k not in before],
+                    no_address=p["no_address"],
+                )
+            )
+            s["edits"] = s["edits"][-12:]
         return view(s)
 
     @app.post("/api/sessions/{sid}/messages")

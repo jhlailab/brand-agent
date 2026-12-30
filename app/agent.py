@@ -26,10 +26,10 @@ OPTIONS = re.compile(r"(?:^|\n)\s*(?:\*{0,2}选项[：:]\*{0,2})")
 def summary(state):
     result = view(state)["export"]
     label = "已满足 GEO 提交要求" if result["compatible"] else "已保存为草稿"
-    details = "；".join(result["issues"])
+    details = "" if state.get("stopped") else "；".join(result["issues"])
     filled = [v for k, v in result["payload"].items() if v and k in profile.REQUIRED]
     return f"{label}。已确认{'、'.join(filled) or '的必填资料暂为空'}。" + (
-        f"\n{details}。" if details else "可以预览并导出，也可以继续补充。"
+        f"\n{details}。" if details else "随时可以回来补充或修改。"
     )
 
 
@@ -98,7 +98,8 @@ def patch(db, sid, args, user, seen):
 
 
 def _reserve(db, sid, key):
-    if db.read(sid)["usage"][key] >= limits()[key]:
+    state = db.read(sid)
+    if state["usage"][key] >= limits()[key] + state.get("extra", {}).get(key, 0):
         return False
     with db.edit(sid, "request", kind=key) as s:
         s["usage"][key] += 1
@@ -116,10 +117,9 @@ async def lookup(db, sid, kind, query, city="", *, initial=False):
         if any(
             (r["kind"], r["query"], r.get("city") or "") == (kind, query.strip(), city.strip())
             for r in s["searches"]
+            if r["status"] in ("success", "empty")
         ):
             raise ValueError("本次检索已有结果，请直接利用，不再重复调用")
-        if s["usage"]["model"] >= limits()["model"] - 2:
-            raise ValueError("剩余请求仅用于整理和收尾")
     t = monotonic()
     if _reserve(db, sid, kind):
         result = await search.search(kind, query, city, brand=brand)
@@ -136,6 +136,8 @@ async def lookup(db, sid, kind, query, city="", *, initial=False):
     result["seconds"] = round(monotonic() - t, 3)
     with db.edit(sid, "lookup", kind=kind, status=result["status"], seconds=result["seconds"]) as s:
         s["searches"].append(result)
+        if result["status"] in ("error", "unavailable"):
+            result["retryable"] = True
     return result
 
 
@@ -198,21 +200,15 @@ def _finish(db, sid, reply):
     with db.edit(sid, "reply") as s:
         answer = message("assistant", reply["text"].strip())
         answer.update(reply, revision=s["profile"]["revision"])
-        if (
-            view(s)["export"]["compatible"]
-            and not answer.get("review")
-            and (
-                answer.get("mode")
-                or answer["options"]
-                or re.search(r"[？?]|可以告诉我|愿意补充|方便补充|想再了解", answer["text"])
-            )
-        ):
-            s["optional_asked"] = True
         s["messages"].append(answer)
     return view(s)
 
 
 async def run(db, sid, user, initial):
+    if user.get("retrying") and len(db.read(sid)["messages"]) == 1:
+        initial = not db.read(sid)["searches"]
+        if not initial:
+            user = {**user, "text": ""}
     if initial:
         yield "status", {"message": "正在查找高德门店和公开网页…"}
         async for event in initial_search(db, sid, user["text"]):
@@ -220,7 +216,11 @@ async def run(db, sid, user, initial):
         user = {**user, "text": ""}  # The initial name isn't evidence for any additional fact.
     s = db.read(sid)
     # Older conversations had no actionable review. Reuse their saved evidence on explicit resume.
-    resume = user["text"] == "继续完善"
+    resume = bool(
+        re.search(
+            r"继续.*(?:完善|采集|提问|补充|聊|问|收集)|恢复.*(?:采集|提问)|^继续[吧。！]*$", user["text"]
+        )
+    )
     if resume and s["stopped"]:
         with db.edit(sid, "resume") as s:
             s["stopped"] = False
@@ -244,7 +244,8 @@ async def run(db, sid, user, initial):
         return
     stop = not initial and bool(STOP.search(user["text"]))
     summarize = not initial and bool(SUMMARY.fullmatch(user["text"]))
-    if stop:
+    if stop or re.fullmatch(r"先这样|暂停(?:一下|采集|提问)?[吧。！]*", user["text"]):
+        stop = True
         with db.edit(sid, "stop") as s:
             s["stopped"] = True
 
@@ -252,26 +253,28 @@ async def run(db, sid, user, initial):
     ui = {}
     cfg = public_config()
     s = db.read(sid)
+    cfg["limits"]["model"] += s.get("extra", {}).get("model", 0)
     ceiling = min(cfg["limits"]["turn"], max(0, cfg["limits"]["model"] - s["usage"]["model"]))
-    if summarize or (stop and STOP.fullmatch(user["text"])):
+    if stop and (
+        STOP.fullmatch(user["text"])
+        or user["text"].startswith(("先这样", "暂停"))
+        and len(user["text"]) <= 5
+    ):
         text = summary(s)
     elif not cfg["model_ready"]:
         text = "模型尚未配置，暂时无法自动整理。可在品牌资料中直接填写或修改，已保存的信息会保留。"
     elif not ceiling:
-        text = "自动采集已达上限，可继续手动编辑。\n" + summary(s)
+        text = "已保存本轮输入。追加额度后可以继续处理。"
+        ui["retry"] = True
     else:
         messages = prompt.context(s, initial, ceiling)
         seen = s["profile"]["revision"]
         changed_any = bool(user.get("applied"))
-        # A click already carries explicit, validated evidence. The model plans the next question.
-        ask_only = (
-            user.get("action") in ("confirm", "reject", "skip", "none")
-            or (user.get("action") == "select" and changed_any and not user.get("supplement"))
-            or (initial and not interactions.available_sources(s))
-        )
-        pending_before = set(interactions.pending_ids(s))
-        failures = 0
-        reminded = False
+        pending_before = set(interactions.pending_ids(s)) if not card else set()
+        rejected = []
+        retried = False
+        failures_handled = False
+        card = None
         for step in range(ceiling):
             left = ceiling - step
             if not _reserve(db, sid, "model"):
@@ -281,14 +284,14 @@ async def run(db, sid, user, initial):
             if seen != state["profile"]["revision"]:
                 seen = state["profile"]["revision"]
                 messages = prompt.context(state, initial, left)
-            state_info = prompt.current(state)
-            ask = state_info["can_ask"] and state["usage"]["model"] < cfg["limits"]["model"]
-            collecting = ask and not state_info["compatible"]
-            active_tools = prompt.TOOLS if left > 2 and not stop else prompt.TOOLS[:2]
-            if ask:
-                active_tools = [*active_tools, prompt.ASK]
-            if collecting and (ask_only or (left == 1 and step > 0)):
-                active_tools = [prompt.ASK]
+            active_tools = [*prompt.TOOLS, prompt.ASK]
+            if left == 1:
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": "本轮最后一次调用。若仍有商家事实未处理，请调用写入工具；否则可自然答复或使用问题卡。",
+                    }
+                )
             raw = ""
             started = monotonic()
             try:
@@ -298,29 +301,10 @@ async def run(db, sid, user, initial):
                         _track(db, sid, usage, monotonic() - started, reply)
                         break
                     raw += data
-                    # Show only merchant-facing prose. Hold the options line and unverified write claims.
-                    prefix = raw.lstrip().split("\n", 1)[0].rstrip()
-                    if not changed_any:
-                        # Do not release unverified claims before their entire sentence is available.
-                        end = max(prefix.rfind(c) for c in "。？！")
-                        prefix = prefix[: end + 1]
-                        if unverified(prefix, initial):
-                            continue
-                    if (
-                        ask
-                        and not collecting
-                        and not initial
-                        and not prefix.startswith(("选项", "{", "<"))
-                        and len(prefix) > len(sent)
-                        and (len(prefix) >= 8 or sent)
-                    ):
-                        if not sent and db.read(sid)["profile"]["revision"] != seen:
-                            continue
-                        yield "assistant.delta", {"text": prefix[len(sent) :]}
-                        sent = prefix
                 else:
                     raise model.ModelError("未收到完整模型响应。")
             except (model.ModelError, httpx.HTTPError, ValueError, KeyError, TypeError, IndexError) as exc:
+                ui["retry"] = True
                 why = str(exc) if isinstance(exc, model.ModelError) else "模型连接中断或返回格式异常。"
                 text = sent + ("\n" if sent else "") + why + "已写入的内容已保留，可继续补充或手动编辑。"
                 with db.edit(sid, "model.error", message=why):
@@ -341,34 +325,37 @@ async def run(db, sid, user, initial):
                 continue
 
             calls = reply.get("tool_calls") or []
-            partial = False
+
             if not calls:
                 text, options = parse_reply(reply.get("content") or "")
-                if not changed_any and unverified(text, initial):
-                    if not sent and not reminded and left > 1:
-                        reminded = True
-                        messages.append(
-                            {
-                                "role": "system",
-                                "content": "系统检测到本轮尚无任何工具成功写入。请现在调用 apply_profile_patch 存储用户本轮的全部新事实或纠正，切勿只在正文中声称已修改。若没有可写入内容，直接提问。",
-                            }
-                        )
-                        text, options = "", []
-                        continue
-                    text = sent + ("\n" if sent else "") + "这条资料还没核实，我先保留原来的内容。"
+                if s["stopped"] and not summarize and "？" in text:
+                    text = (
+                        text.split("？")[0].rsplit("。", 1)[0] + "。"
+                        if "。" in text.split("？")[0]
+                        else "采集已暂停，随时可以继续维护资料。"
+                    )
                     options = []
-                if collecting and not options and left > 1 and not ask_only:
-                    ask_only = True
+                unproven = unverified(text, initial) and not changed_any
+                invalid_question = not options and "？" in text and not summarize
+                unanswered = (
+                    (user.get("selected") or user.get("action") == "custom")
+                    and not changed_any
+                    and not failures_handled
+                )
+                if (unproven or unanswered) and left > 1 and not retried:
+                    retried = True
                     messages.append(
                         {
                             "role": "system",
-                            "content": "请调用 ask_merchant，给出有针对性的具体问题和可直接选择的答案。",
+                            "content": "核对真实结果，先处理本次回答，未写入就解释原因。提问用 ask_merchant，可直接答疑或收尾。",
                         }
                     )
-                    text = ""
+                    text, options = "", []
                     continue
-                if not ask:
-                    text, options = summary(s), []
+                if unproven:
+                    text, options = "这条信息还未通过核实，可以换个说法或稍后再处理。", []
+                if options or invalid_question:
+                    ui = {"mode": "single" if options else "free", "topic": text}
                 break
 
             messages.append(reply)
@@ -378,14 +365,41 @@ async def run(db, sid, user, initial):
                     args = json.loads(call["function"]["arguments"] or "{}")
                     if not isinstance(args, dict):
                         raise ValueError("请使用对象参数")
-                    if fn == "ask_merchant" and ask:
+                    if fn == "ask_merchant":
+                        if (
+                            (user.get("selected") or user.get("action") == "custom")
+                            and not changed_any
+                            and not failures_handled
+                        ):
+                            failures_handled = True
+                            raise ValueError(
+                                "请先处理已选答案及补充，写入全部可用信息。无法写入时请解释原因。"
+                            )
+                        if s["stopped"]:
+                            raise ValueError("已暂停提问，请处理完请求后自然回复")
+                        if rejected:
+                            raise ValueError("本轮有未写入的信息，请先说明原因或修正，暂不问下一题")
                         if len(calls) != 1:
                             raise ValueError("请先完成资料更新，再根据最新档案单独提问")
                         ui = interactions.question(args, s)
                         text = ui.pop("text")
                         options = ui.pop("options")
                         break
-                    if fn == "get_brand_profile":
+                    if fn == "set_collection":
+                        if type(args.get("paused")) != bool:
+                            raise ValueError("须指定暂停状态")
+                        with db.edit(sid, "collection") as s:
+                            s["stopped"] = args["paused"]
+                        result = prompt.current(s)
+                    elif fn == "review_candidates":
+                        if len(calls) != 1 or not isinstance(args.get("ids"), list):
+                            raise ValueError("请单独调用并提供候选 ID")
+                        card = interactions.offer(s, args["ids"])
+                        if not card:
+                            raise ValueError("没有这些待核对项")
+                        text = args.get("text") or card["text"]
+                        break
+                    elif fn == "get_brand_profile":
                         s = db.read(sid)
                         result = prompt.current(s)
                         seen = result["revision"]
@@ -395,10 +409,11 @@ async def run(db, sid, user, initial):
                         if fields:
                             changed_any = True
                             yield "profile.updated", dict(session=view(s), changed_fields=fields)
-                        failures += int(not fields)
-                        partial = bool(errors)
+                        if fields:
+                            rejected.clear()
+                        rejected.extend(e["reason"] for e in errors)
                         result = dict(changed=fields, errors=errors, latest=prompt.current(s))
-                    elif fn in ("web_search", "search_poi") and left > 2 and not stop:
+                    elif fn in ("web_search", "search_poi") and left > 1:
                         kind = "web" if fn == "web_search" else "poi"
                         yield (
                             "status",
@@ -413,52 +428,75 @@ async def run(db, sid, user, initial):
                         )
                         yield "search.completed", {"search": r}
                         result = prompt.results(r)
+                        if r.get("retryable"):
+                            ui["retry"] = True
+                        if r["status"] == "unavailable":
+                            ui["budget"] = True
                     else:
                         raise ValueError("该工具不可用，请基于当前档案收尾")
                 except (ValueError, KeyError, TypeError) as exc:
                     why = str(exc) if isinstance(exc, ValueError) else "工具参数格式不正确"
-                    if fn in ("apply_profile_patch", "ask_merchant"):
-                        failures += 1
-                        partial = True
+                    if fn == "apply_profile_patch":
+                        rejected.append(why)
                     with db.edit(sid, "tool.rejected", tool=fn, reason=why) as s:
                         pass
                     seen = s["profile"]["revision"]
                     result = dict(error=why, latest=prompt.current(s))
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": encode(result)})
-            new_pending = set(interactions.pending_ids(s)) - pending_before
-            if new_pending and not stop:
-                offered = interactions.offer(s, new_pending, first=initial)
-                if offered:
-                    text, options = offered.pop("text"), []
-                    ui = offered
-                    break
             if text:
                 break
-            if failures >= 2 or (changed_any and not partial):
-                ask_only = True
-            if left == 2:
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": "不要重复操作。如需继续，直接用 ask_merchant 问一件具体的事。",
-                    }
-                )
+
+        s = db.read(sid)
+        new = set(interactions.pending_ids(s)) - pending_before
+        if not card and new and not ui.get("mode"):
+            card = interactions.offer(s, new, first=initial)
+        if card:
+            text = card["text"] if ui.get("mode") or not text else text
+            ui = {"review": card["review"]}
+            options = []
+        if (
+            (user.get("selected") or user.get("action") == "custom")
+            and not changed_any
+            and not rejected
+            and not ui.get("retry")
+            and not user.get("source_id")
+        ):
+            text = "这次回答还没有写进档案。" + text
+        if rejected:
+            text = "以下内容还需要核实。" + "；".join(dict.fromkeys(rejected))[:260]
+            ui = {"retry": True}
+            options = []
+        if not text and changed_any and not rejected:
+            text = "本轮已达调用上限，刚才的修改已经保存。可以继续聊天。"
+        if not text:
+            text = "本轮已达调用上限，已保留原消息与本轮写入的内容。"
+            ui = {"retry": True}
     s = db.read(sid)
-    if not text:
-        if not stop and not view(s)["export"]["compatible"]:
-            text = f"关于「{view(s)['name']}」，顾客通常来找你解决什么问题？"
-            ui = {"mode": "free"}
-        else:
-            text = summary(s)
     if initial:
         note = _search_note(s)
         if not note and not ui.get("review"):
             note = "查到了一些公开信息，还不能确定是否属于这家品牌。"
         text = note + text
-    if s["usage"]["model"] >= cfg["limits"]["model"] and "上限" not in text:
-        text = (sent + "\n" if sent else "") + "自动采集已达上限，请继续手动编辑。\n" + summary(s)
-        options, ui = [], {}
+    remaining = prompt.current(s)["remaining"]
+    if min(remaining.values()) <= 0:
+        ui["budget"] = True
+    if (
+        0 < min(remaining.values())
+        and (remaining["web"] == 1 or remaining["poi"] == 1)
+        and not s.get("search_notice")
+    ):
+        with db.edit(sid, "search.notice") as s:
+            s["search_notice"] = True
+        text += f"\n剩余网页检索 {remaining['web']} 次、地图检索 {remaining['poi']} 次。"
+    if remaining["model"] <= 2:
+        text += f"\n还可调用模型 {remaining['model']} 次。"
+    if view(s)["export"]["compatible"] and not s.get("notified") and not s["stopped"]:
+        with db.edit(sid, "compatible") as s:
+            s["notified"] = True
+        text += "\n基础资料已齐，可以导出或继续完善。"
+    if ui.get("mode"):
+        ui["topic"] = ui.get("topic") or text
     session = _finish(db, sid, dict(text=text.strip(), options=options, **ui))
-    if tail := text[len(sent) :]:
-        yield "assistant.delta", {"text": tail}
+    for pos in range(0, len(text), 30):
+        yield "assistant.delta", {"text": text[pos : pos + 30]}
     yield "turn.completed", {"session": session}

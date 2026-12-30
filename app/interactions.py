@@ -3,6 +3,7 @@
 import re
 
 from . import profile
+from .config import limits
 from .search import _norm
 from .store import message
 
@@ -140,29 +141,73 @@ def respond(s, text, action):
     p = s["profile"]
     prev = s["messages"][-1]
     clicked = action is not None
-    if action:
-        if (
-            prev["role"] != "assistant"
-            or action["message_id"] != prev["id"]
-            or action["expected_revision"] != p["revision"]
-        ):
-            raise profile.ConflictError("档案或问题已更新，请按最新内容选择")
-    else:
+    if not action:
         action = _affirmative(text, prev, p)
     if not action:
         return message("user", text), []
     kind = action["kind"]
+    if (
+        prev["role"] != "assistant"
+        and kind not in ("retry", "extend", "confirm", "edit", "reject", "later")
+    ) or (clicked and (action["message_id"] != prev["id"] or action["expected_revision"] != p["revision"])):
+        raise profile.ConflictError("问题已更新，请按最新档案操作")
+    if kind == "extend":
+        extra = s.setdefault("extra", {})
+        for k in ("model", "web", "poi"):
+            extra[k] = extra.get(k, 0) + limits()[k]
+        last = next((m for m in reversed(s["messages"]) if m["role"] == "user"), prev)
+        if prev.get("retry") or prev["role"] == "user":
+            return {**last, "retrying": True}, []
+        return message("user", "已同意追加额度，请继续"), []
+    if kind == "retry":
+        last = next(m for m in reversed(s["messages"]) if m["role"] == "user")
+        return {**last, "retrying": True}, []
+    if (
+        kind in ("skip", "na", "private", "none", "custom", "select")
+        and prev.get("revision", p["revision"]) != p["revision"]
+    ):
+        raise profile.ConflictError("问题已过期，请重新提问")
     changed = []
-    if kind in ("confirm", "reject"):
+    if kind == "edit":
+        ids = action["fact_ids"]
+        if len(ids) != 1 or ids[0] not in pending_ids(s):
+            raise profile.ConflictError("候选已失效")
+        fact = profile._fact(p, ids[0])
+        op = (
+            dict(op="confirm", id=ids[0])
+            if text == fact["value"]
+            else dict(op="edit", id=ids[0], value=text)
+        )
+        changed = profile.apply(p, [op], p["revision"])
+        user = message("user", "修改并确认" + profile.FIELDS[fact["field"]][0] + "为" + text)
+    elif kind in ("later", "skip", "na", "private", "custom", "none"):
+        user = message(
+            "user",
+            {
+                "later": "稍后核对",
+                "skip": "先跳过",
+                "na": "不适用",
+                "private": "不方便透露",
+                "custom": text,
+                "none": "以上都不是",
+            }[kind],
+        )
+        if kind == "custom" and not text:
+            raise ValueError("请填写回答")
+        if kind == "none" and prev.get("source_ids"):
+            s["rejected_sources"] = list(set(s.get("rejected_sources", [])) | set(prev["source_ids"]))
+    elif kind in ("confirm", "reject"):
         ids = action.get("fact_ids", [])
-        shown = set(prev.get("review", []))
+        shown = set(pending_ids(s)) if clicked else set(prev.get("review", []))
         chosen = [f for f in p["facts"] if f["id"] in ids and f["status"] == "pending"]
         if not ids or not set(ids) <= shown or len(chosen) != len(ids):
             raise profile.ConflictError("候选资料已变更，请查看最新档案")
         if kind == "confirm" and not _can_confirm(p["facts"], chosen):
             raise ValueError("请分开核对不同来源及敏感内容")
         reject_brand = (
-            kind == "reject" and set(ids) == shown and any(f["source"] in profile.EXTERNAL for f in chosen)
+            kind == "reject"
+            and text == "不是这个品牌"
+            and any(f["source"] in profile.EXTERNAL for f in chosen)
         )
         if reject_brand:
             excluded = {f["evidence"]["source_id"] for f in chosen if f["source"] in profile.EXTERNAL}
@@ -187,6 +232,12 @@ def respond(s, text, action):
         )
         if not clicked:
             user["text"] = text
+        if reject_brand:
+            ids = [
+                f["id"]
+                for f in p["facts"]
+                if f["status"] == "pending" and f["evidence"].get("source_id") in excluded
+            ]
         changed = profile.apply(p, [{"op": kind, "id": i} for i in ids], p["revision"])
         user.update(fact_ids=ids)
         for f in p["facts"]:
@@ -199,12 +250,16 @@ def respond(s, text, action):
             not indices
             or len(set(indices)) != len(indices)
             or any(i < 0 or i >= len(opts) for i in indices)
-            or (prev.get("mode") != "multi" and len(indices) > 1)
+            or (prev.get("source_ids") and len(indices) > 1)
         ):
             raise ValueError("请从当前问题中选择有效选项")
         if prev.get("revision", p["revision"]) != p["revision"]:
             raise profile.ConflictError("档案刚刚修改过，请继续对话或要求重新提问")
         labels = [opts[i] for i in indices]
+        if len(labels) > 1 and any(
+            re.fullmatch(r"没有|都没有|不适用|以上都不是|无|均无|都不做|都不提供", v) for v in labels
+        ):
+            raise ValueError("否定选项请单独提交")
         if not clicked:
             text = ""
         user = message("user", "、".join(labels) + ("。" + text if text else ""))
@@ -215,6 +270,9 @@ def respond(s, text, action):
             place = next((src for src in available_sources(s) if src["id"] == source_id), None)
             if not place:
                 raise profile.ConflictError("门店候选已失效")
+            s["rejected_sources"] = list(
+                set(s.get("rejected_sources", [])) | (set(prev["source_ids"]) - {source_id})
+            )
             p["selected_source_id"] = source_id
             changed = prefill(s, place)
             user["source_id"] = source_id
@@ -233,29 +291,21 @@ def respond(s, text, action):
                     for f in p["facts"]:
                         if f["id"] in ids:
                             f["evidence"]["confirmation"] = dict(message_id=user["id"], via="store_choice")
-        elif prev.get("field") in DIRECT:
-            # Only exact atomic labels. Additional free text still reaches the tool loop.
-            field = prev["field"]
-            for label in labels:
-                if (
-                    profile._sensitive(field, label)
-                    or profile._DENIAL.search(label)
-                    or FALLBACK.fullmatch(label)
-                ):
-                    continue
-                if text and label in text and profile._DENIAL.search(text):
-                    continue
-                op = dict(op="add", field=field, value=label, quote=label, source="user")
-                try:
-                    changed += profile.apply(p, [op], p["revision"], message=user)
-                except ValueError:
-                    continue
-    elif kind in ("skip", "none"):
-        user = message("user", "先跳过这个问题" if kind == "skip" else "以上都不是")
-        if kind == "none" and prev.get("source_ids"):
-            s["rejected_sources"] = list(set(s.get("rejected_sources", [])) | set(prev["source_ids"]))
     else:
         raise ValueError("不支持的回答方式")
+    if prev.get("mode") and kind in ("select", "skip", "none", "custom", "na", "private"):
+        user["question"] = {
+            k: prev[k] for k in ("text", "topic", "mode", "options", "field", "scope") if k in prev
+        }
+        s.setdefault("responses", []).append(
+            dict(topic=prev.get("topic") or prev["text"], result=kind, answer=user["text"][:300])
+        )
+    if kind in ("confirm", "reject", "edit", "later"):
+        user["reviewed"] = (
+            [dict(field=f["field"], value=f["value"], scope=f["scope"]) for f in chosen]
+            if kind in ("confirm", "reject")
+            else []
+        )
     user.update(action=kind, reply_to=prev["id"], applied=list(dict.fromkeys(changed)))
     return user, user["applied"]
 
@@ -280,12 +330,7 @@ def question(args, state):
         if not isinstance(item, str):
             continue
         item = item.strip()
-        if (
-            0 < len(item) <= 70
-            and item not in options
-            and not FALLBACK.fullmatch(item)
-            and not profile._sensitive("brand_features", item)
-        ):
+        if 0 < len(item) <= 70 and item not in options and not FALLBACK.fullmatch(item):
             options.append(item)
     field = args.get("field")
     if not isinstance(field, str) or field not in DIRECT or mode == "free":
@@ -308,4 +353,12 @@ def question(args, state):
             field = None
     if mode != "free" and not options:
         raise ValueError("请给出紧扣问题的非敏感、具体回答选项")
-    return dict(text=text.strip(), mode=mode, options=options[:6] if mode != "free" else [], field=field)
+    meta = {k: str(args.get(k) or "")[:300] for k in ("topic", "purpose", "grounding", "reason", "scope")}
+    meta["topic"] = meta["topic"] or text
+    if any(
+        r["topic"] == meta["topic"] and r["result"] in ("private", "na") for r in state.get("responses", [])
+    ):
+        raise ValueError("该主题不适用或不便透露")
+    return dict(
+        text=text.strip(), mode=mode, options=options[:16] if mode != "free" else [], field=field, **meta
+    )

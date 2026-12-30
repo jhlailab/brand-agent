@@ -44,12 +44,15 @@ export interface Message {
   mode?: 'single' | 'multi' | 'free'
   revision?: number
   review?: string[]
+  source_ids?: string[]
+  budget?: boolean
+  retry?: boolean
   at: string
 }
 export interface ReplyAction {
   message_id: string
   expected_revision: number
-  kind: 'confirm' | 'reject' | 'select' | 'skip' | 'none'
+  kind: 'confirm' | 'reject' | 'select' | 'skip' | 'none' | 'custom' | 'later' | 'private' | 'na' | 'edit' | 'extend' | 'retry'
   fact_ids?: string[]
   indices?: number[]
 }
@@ -100,6 +103,8 @@ export interface Config {
   limits: Usage
 }
 export interface Session {
+  extra?: Record<string,number>
+  paused?: boolean
   id: string
   name: string
   updated_at: string

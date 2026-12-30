@@ -261,7 +261,11 @@ def _evidence_user(profile, op, message, field, value, scope):
     certain = exact and not _DENIAL.search(clause) and (not scope or scope in clause)
     if _sensitive(field, value) and not certain:
         raise ValueError("敏感信息需要明确肯定的原话")
-    return {"message_id": message["id"], "quote": quote}, certain
+    evidence = {"message_id": message["id"], "quote": quote}
+    if message.get("question"):
+        evidence["question"] = message["question"]["text"]
+        evidence["selected"] = message.get("selected", [])
+    return evidence, certain and not (message.get("selected") and _sensitive(field, value))
 
 
 def _evidence_derived(profile, op, field, value, scope):

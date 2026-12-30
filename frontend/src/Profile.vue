@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import {
-  Check, CircleCheck, Info, Plus, PencilLine, Trash2, ExternalLink, X, Clock3, ShieldCheck,
+  Info, Plus, PencilLine, Trash2, ExternalLink, X,
   Building2, Shapes, MapPin, PackageOpen, Sparkles, AlignLeft, Wallet, Users, Target, ChevronDown,
 } from 'lucide-vue-next'
 import {
@@ -24,7 +24,7 @@ const prompts: Record<Field, string> = {
   brand_positioning: '用一句话介绍你的品牌',
 }
 const rows = computed(() => fields.map((field, i) => {
-  const facts = props.session.facts.filter(fact => fact.field === field)
+  const facts = props.session.facts.filter(fact => fact.field === field && fact.status === "confirmed")
   const confirmed = facts.some(f => f.status === 'confirmed')
   const noAddress = field === 'company_address' && props.session.no_address
   return {
@@ -40,26 +40,9 @@ const emptyRequired = computed(() => emptyRows.value.filter(r => r.required).len
 const count = computed(() => rows.value.filter(r => r.confirmed).length)
 const requiredCount = computed(() => rows.value.filter(r => r.required && !r.issue).length)
 const sources = computed(() => new Map(props.session.searches.flatMap(s => s.sources.map(f => [f.id, f] as const))))
-const groups = computed(() => {
-  const grouped = new Map<string, Fact[]>()
-  for (const row of rows.value) {
-    if (single.includes(row.field) && row.facts.filter(f => f.status === 'pending').length !== 1) continue
-    for (const fact of row.facts) {
-      const id = fact.evidence.source_id
-      if (!id || fact.sensitive || fact.status !== 'pending' || !['poi', 'web'].includes(fact.source)) continue
-      grouped.set(id, [...(grouped.get(id) ?? []), fact])
-    }
-  }
-  return [...grouped].filter(([, facts]) => facts.length > 1)
-})
-const popup = ref<'edit' | 'source' | 'confirm' | 'remove' | 'noAddress' | ''>('')
+const popup = ref<'edit' | 'source' | 'remove' | 'noAddress' | ''>('')
 const picked = ref<Fact>()
-const pendingCount = computed(() => props.session.facts.filter(f => f.status === 'pending').length)
-const panel = ref<HTMLElement>()
-function locatePending() {
-  const first = panel.value?.querySelector('.source-group, .field:has(.pending)')
-  first?.scrollIntoView({ block: 'start' })
-}
+
 const field = ref<Field>('name')
 const value = ref('')
 const scope = ref('')
@@ -72,12 +55,11 @@ const source = computed(() => sources.value.get(picked.value?.evidence.source_id
 const evidence = computed(() => picked.value?.evidence)
 const original = computed(() => props.session.messages.find(m => m.id === evidence.value?.message_id))
 const dependencies = computed(() => props.session.facts.filter(f => evidence.value?.depends_on?.includes(f.id)))
-const pending = computed(() => picked.value?.status === 'pending')
 const title = computed(() => {
   if (popup.value === 'edit') return (picked.value ? '编辑' : '添加') + labels[field.value]
   if (popup.value === 'source') return '资料来源'
   if (popup.value === 'noAddress') return '标记为无实体地址'
-  if (popup.value === 'remove') return pending.value ? '拒绝这条候选' : '删除这条资料'
+  if (popup.value === 'remove') return '删除这条资料'
   return '确认' + labels[field.value]
 })
 function open(kind: typeof popup.value, key: Field, fact?: Fact) {
@@ -118,7 +100,7 @@ function submit() {
     const action = item ? { op: 'edit' as const, id: item.id } : { op: 'add' as const, field: field.value }
     ops = [{ ...action, value: value.value.trim(), scope: scope.value.trim() || null }]
   } else if (item) {
-    ops = [{ op: popup.value === 'remove' ? pending.value ? 'reject' : 'delete' : 'confirm', id: item.id }]
+    ops = [{ op: 'delete', id: item.id }]
   } else return
   commit(ops, revision.value)
 }
@@ -130,7 +112,6 @@ function submit() {
       <div class="row">
         <h2>品牌资料</h2>
         <div class="row">
-          <button v-if="pendingCount" class="pending pending-link" @click="locatePending">{{ pendingCount }} 项待确认</button>
           <span class="confirmed-progress">已确认 <b>{{ count }}</b> / 9</span>
         </div>
       </div>
@@ -140,19 +121,9 @@ function submit() {
         <span>必填完成 {{ requiredCount }}/5</span>
       </div>
     </header>
-    <div ref="panel" class="profile-scroll scroll">
+    <div class="profile-scroll scroll">
       <div v-if="warning && !popup" class="warn row" role="alert">
         <span>{{ warning }}</span><button aria-label="关闭" class="icon" @click="warning = ''"><X /></button>
-      </div>
-      <div v-for="[id, facts] in groups" :key="id" class="source-group">
-        <strong>{{ sourceLabels[facts[0]!.source] }} · {{ sources.get(id)?.title || facts[0]!.evidence.title || '待确认资料' }}</strong>
-        <button v-for="f in facts" :key="f.id" @click="open('source', f.field, f)">
-          <span>{{ labels[f.field] }}</span>{{ f.scope ? f.scope + ' · ' : '' }}{{ f.value }}
-        </button>
-        <button class="soft" data-testid="confirm-group" :disabled="busy"
-          @click="commit(facts.map(f => ({ op: 'confirm' as const, id: f.id })), session.revision)">
-          <Check />这些都正确
-        </button>
       </div>
       <template v-for="r in rows" :key="r.field">
         <button v-if="r.field === emptyRows[0]?.field" class="empty-toggle" data-testid="toggle-empty"
@@ -174,18 +145,14 @@ function submit() {
                   <span v-if="f.scope" class="scope">{{ f.scope }}</span>{{ f.value }}
                 </button>
                 <div class="actions">
-                  <button v-if="f.status === 'pending'" data-testid="confirm" class="icon accept" title="确认"
-                    :aria-label="'确认' + f.value" @click="open('confirm', r.field, f)"><Check /></button>
                   <button class="icon" data-testid="edit" title="编辑" :aria-label="'编辑' + labels[r.field]"
                     @click="open('edit', r.field, f)"><PencilLine /></button>
-                  <button class="icon remove" data-testid="delete" :title="f.status === 'pending' ? '拒绝' : '删除'"
-                    :aria-label="(f.status === 'pending' ? '拒绝' : '删除') + f.value"
-                    @click="open('remove', r.field, f)"><component :is="f.status === 'pending' ? X : Trash2" /></button>
+                  <button class="icon remove" data-testid="delete" :title="'删除'"
+                    :aria-label="('删除') + f.value"
+                    @click="open('remove', r.field, f)"><component :is="Trash2" /></button>
                 </div>
               </div>
               <div class="meta">
-                <span v-if="f.status === 'confirmed'" class="ok"><CircleCheck />已确认</span>
-                <span v-else class="pending"><Clock3 />{{ f.sensitive ? '需单独确认' : '待确认' }}</span>
                 <button title="查看资料来源" @click="open('source', r.field, f)">{{ sourceLabels[f.source] }}<Info /></button>
               </div>
             </div>
@@ -213,7 +180,6 @@ function submit() {
           适用业务（选填）
           <input v-model="scope" data-testid="fact-scope" placeholder="仅适用于某项业务时填写" maxlength="100">
         </label>
-        <p v-if="unchanged && pending" class="muted">要保留当前内容，请关闭后点击条目右侧的确认按钮。</p>
         <p v-else class="muted">保存后即为已确认资料，可用于 GEO 导出。</p>
         <button v-if="field === 'company_address' && !session.no_address" class="link"
           type="button" @click="popup = 'noAddress'">我没有实体经营地址</button>
@@ -222,7 +188,6 @@ function submit() {
         <p>将清空经营地址和关联的门店资料，档案保留为草稿。后续可以重新添加真实地址。</p>
       </div>
       <div v-else-if="picked" class="form">
-        <p v-if="picked.sensitive && popup === 'confirm'" class="note"><ShieldCheck />请核对内容和适用范围，确认后可用于 GEO。</p>
         <p v-if="popup === 'remove'" class="muted">此操作会同时移除依赖这条信息的归纳内容。</p>
         <p><span class="scope">{{ labels[field] }}</span>{{ picked.scope ? picked.scope + ' · ' : '' }}{{ picked.value }}</p>
         <template v-if="popup !== 'remove'">
@@ -247,7 +212,7 @@ function submit() {
         <button v-if="popup !== 'source'" :class="popup === 'remove' ? 'danger' : 'primary'" data-testid="commit"
           :disabled="busy || revision !== session.revision || (popup === 'edit' && (!value.trim() || unchanged))" @click="submit">
           {{ busy ? '正在保存…' : popup === 'edit' ? '保存' :
-            popup === 'remove' ? pending ? '拒绝' : '删除' : '确认' }}
+            popup === 'remove' ? '删除' : '确认' }}
         </button>
       </template>
     </Modal>

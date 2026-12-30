@@ -186,7 +186,7 @@ def _web(row: dict, brand: str) -> dict | None:
     # Keep a short passage close to the literal match. A snippet is never labelled as body text.
     pos = body.casefold().find(brand.casefold())
     start = max(0, pos - 100)
-    passage = body[start : start + 550] or snippet
+    passage = body[start : start + 1500] or snippet
     if not passage or not any(_norm(brand) in _norm(v) for v in (title, passage)):
         return None
     published = row.get("date") or row.get("publish_time")

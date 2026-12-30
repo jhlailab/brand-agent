@@ -30,8 +30,6 @@ async def stream(messages, tools):
     )
     if host.hostname == "api.deepseek.com":
         body["thinking"] = {"type": "disabled"}
-        if len(tools) == 1 and tools[0]["function"]["name"] == "ask_merchant":
-            body["tool_choice"] = {"type": "function", "function": {"name": "ask_merchant"}}
     calls = {}
     content = ""
     usage = {}

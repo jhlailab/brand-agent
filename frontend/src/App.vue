@@ -250,7 +250,7 @@ onMounted(async () => {
         <div class="list-row row" v-for="item in details" :key="item.key">
           <div><strong>{{ item.label }}</strong><p class="muted">{{ item.name }}</p></div>
           <span :class="item.ready ? 'ok' : 'pending'">{{ item.ready ? '已配置' : '未配置' }}</span>
-          <span v-if="config" class="muted">{{ current?.usage[item.key] ?? 0 }} / {{ config.limits[item.key] }} 次</span>
+          <span v-if="config" class="muted">{{ current?.usage[item.key] ?? 0 }} / {{ config.limits[item.key]+(current?.extra?.[item.key] || 0) }} 次</span>
         </div>
         <p class="muted">次数按每份档案计算。达到上限后，仍可手动编辑和导出。</p>
         <p v-if="partial" class="note">部分服务尚未配置，请检查项目根目录的 .env 文件并重启服务。</p>
