@@ -17,10 +17,11 @@ const current = ref<Session>()
 const name = ref('')
 const chat = ref<InstanceType<typeof ChatPane>>()
 const loading = ref(false)
+const opening = ref(false)
 const streaming = ref(false)
 const patching = ref(false)
 const saving = ref(false)
-const busy = computed(() => loading.value || streaming.value || patching.value || saving.value)
+const busy = computed(() => opening.value || loading.value || streaming.value || patching.value || saving.value)
 const panel = ref(false)
 const pop = ref<'export' | 'history' | 'config' | ''>('')
 const history = ref<Summary[]>([])
@@ -69,6 +70,7 @@ function select(item?: Session) {
   const hash = item ? '#/' + item.id : ''
   window.history.replaceState(null, '', location.pathname + hash)
   document.title = item ? item.name + ' · Brand Agent' : 'Brand Agent · 品牌档案'
+  opening.value = !!item?.active_run && item.messages.length === 1 && item.searches.length < 2
   current.value = item
   pop.value = ''
   name.value = warning.value = success.value = ''
@@ -81,6 +83,7 @@ async function create() {
   loading.value = true
   try {
     select(await api<Session>('/sessions', { name: name.value.trim() }))
+    opening.value = true
     await nextTick()
     chat.value?.start()
   } catch (e) { warning.value = errorText(e) }
@@ -182,17 +185,17 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="shell" :class="{ active: current }">
+  <div class="shell" :class="{ active: current && !opening }">
     <header class="topbar row">
       <button class="brand" title="新建品牌档案" :disabled="busy" @click="select()">
         <img src="/mark.svg" alt=""><span>Brand Agent</span>
       </button>
-      <span class="divider" v-if="current" />
-      <span class="session-name" v-if="current">{{ current.name }}</span>
+      <span class="divider" v-if="current && !opening" />
+      <span class="session-name" v-if="current && !opening">{{ current.name }}</span>
       <nav class="row">
-        <button data-testid="history" class="history ghost" :disabled="busy" aria-label="我的品牌档案"
+        <button v-if="!opening" data-testid="history" class="history ghost" :disabled="busy" aria-label="我的品牌档案"
           title="我的品牌档案" @click="showHistory"><FolderClosed /><span>我的品牌档案</span></button>
-        <template v-if="current">
+        <template v-if="current && !opening">
           <button data-testid="save" class="ghost" aria-label="保存" title="保存到本机" :disabled="patching || saving"
             @click="refresh(true)"><Save /><span>保存</span></button>
           <button data-testid="export" class="primary" :disabled="patching || saving" @click="preview">
@@ -236,13 +239,19 @@ onMounted(async () => {
       </footer>
     </template>
 
-    <main v-else class="workspace" :class="{ showProfile: panel }">
+    <main v-else-if="opening" class="brand-loading" role="status" aria-live="polite" data-testid="brand-loading">
+      <div class="lookup-mark" aria-hidden="true"><img src="/mark.svg" alt=""></div>
+      <h1>正在查找品牌公开资料</h1>
+      <p>我会整理与「{{current?.name}}」相关的经营线索。</p>
+      <p>接下来，你可以核对资料，也可以直接补充。</p>
+    </main>
+    <main v-if="current" v-show="!opening" class="workspace" :class="{ showProfile: panel }">
       <button class="mobile-profile row" data-testid="mobile-profile" :aria-expanded="panel" @click="panel = !panel">
         <BookOpen />品牌资料
         <ChevronDown :class="{ flipped: panel }"/>
       </button>
       <Profile :session="current" :changed="changed" :patch="patch" :key="'p' + current.id" />
-      <ChatPane :session="current" :config="config" ref="chat" :key="current.id"
+      <ChatPane @ready="opening = false" :session="current" :config="config" ref="chat" :key="current.id"
         @settings="pop = 'config'" @update="update" @busy="streaming = $event" @refresh="refresh()" />
     </main>
     <div v-if="success" class="toast" role="status"><Check />{{ success }}</div>
@@ -296,3 +305,33 @@ onMounted(async () => {
     </Modal>
   </div>
 </template>
+
+<style scoped>
+.brand-loading {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 24px 24px 12vh;
+  overflow-wrap: anywhere;
+}
+.lookup-mark { position:relative; padding:14px; margin-bottom:26px }
+.lookup-mark img { width:48px;display:block }
+.lookup-mark::before {
+  content:"";
+  position:absolute;
+  inset:0;
+  border:2px solid #e7e4ff;
+  border-top-color:var(--primary);
+  border-radius:50%;
+  animation:lookup-turn 1.4s linear infinite;
+}
+.brand-loading h1 { font-size:clamp(23px,3vw,30px);margin:0 0 12px }
+.brand-loading p { color:var(--muted);max-width:100%;margin:2px 0;line-height:1.75 }
+@keyframes lookup-turn { to {transform:rotate(360deg)} }
+@media(prefers-reduced-motion:reduce) { .lookup-mark::before {animation:none} }
+</style>

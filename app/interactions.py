@@ -136,6 +136,22 @@ def _affirmative(text, previous, p):
     return None
 
 
+def business_question(question):
+    """Legacy industry cards sometimes actually ask which services the merchant provides."""
+    if question.get("field") != "industry":
+        return False
+    subject = question.get("text", "").splitlines()[-1]
+    return bool(re.search(r"业务|主营|经营项目|产品|服务项目|提供.{0,6}服务", subject)) and not re.search(
+        r"所属行业|属于.{0,4}行业|行业分类|行业大类", subject
+    )
+
+
+def answer_field(question):
+    if business_question(question):
+        return "main_products"
+    return question.get("field")
+
+
 def respond(s, text, action):
     """Runs inside the same short transaction as appending the user message."""
     p = s["profile"]
@@ -356,13 +372,13 @@ def respond(s, text, action):
                         if f["id"] in ids:
                             f["evidence"]["confirmation"] = dict(message_id=user["id"], via="store_choice")
         elif (
-            prev.get("field") in DIRECT
+            answer_field(prev) in DIRECT
             and prev.get("atomic", True)
             and (not prev.get("scope") or prev.get("scope") in prev["text"])
             and not text
             and not re.search(r"哪款|哪种产品的|针对|其中|仅限|是否|有没有|哪一项业务", prev["text"])
         ):
-            field = prev["field"]
+            field = answer_field(prev)
             scope = prev.get("scope") or None
             if scope and field not in profile.SCOPED:
                 scope = None
@@ -395,7 +411,7 @@ def respond(s, text, action):
             for v in labels
             if not any(
                 f["value"] == v
-                and f["field"] == prev.get("field")
+                and f["field"] == answer_field(prev)
                 and f["evidence"].get("message_id") == user["id"]
                 for f in p["facts"]
             )
@@ -415,7 +431,10 @@ def respond(s, text, action):
             dict(
                 topic=prev.get("topic") or prev["text"],
                 field=prev.get("field"),
+                goal=prev.get("goal"),
+                scope=prev.get("scope"),
                 message_id=prev["id"],
+                clicked=user["id"] if kind == "skip" else None,
                 result="submitted" if kind == "custom" else kind,
                 answer=user["text"][:300],
             )
@@ -474,7 +493,22 @@ def question(args, state):
             and not re.fullmatch("不适用|不方便透露|以上都不是|不便透露|不方便透露.*|不方便说|不想说", item)
         ):
             options.append(item)
-    field = args.get("field")
+    goal = args.get("goal")
+    if goal is not None and (not isinstance(goal, str) or goal not in profile.FIELDS):
+        raise ValueError("请标明实际采集的主题")
+    field = answer_field({"text": text, "field": args.get("field")})
+    if mode == "free" and field != "company_address" and args.get("exact_input") is not True:
+        raise ValueError(
+            "请从已知业务中找可判断的具体做法，调用 single 或 multi 给出选项。只有必须精确输入时才标 exact_input。"
+        )
+    if mode == "single" and field in (
+        "main_products",
+        "brand_features",
+        "target_customers",
+        "feature_details",
+    ):
+        if not re.search(r"唯一|只能|最常|最大|最多|最主要|首选|第一位|优先选|只能选一|占比最高", text):
+            mode = "multi"
     topic_key = field if isinstance(field, str) and field in profile.FIELDS else None
     if not isinstance(field, str) or field not in DIRECT or mode == "free":
         field = None
@@ -512,7 +546,7 @@ def question(args, state):
             field = None
     if mode == "free":
         options = []
-    if mode != "free" and not options:
+    if mode != "free" and len(options) < 2:
         raise ValueError("请给出紧扣问题的非敏感、具体回答选项")
     meta = {k: str(args.get(k) or "")[:300] for k in ("topic", "purpose", "grounding", "reason", "scope")}
     meta["scope"] = scope[:300]
@@ -522,6 +556,7 @@ def question(args, state):
         mode=mode,
         options=options[:16] if mode != "free" else [],
         field=field or topic_key,
+        goal=topic_key or goal,
         atomic=bool(field),
         **meta,
     )
@@ -539,10 +574,32 @@ def mark_topic(state, message_id, status):
     record = dict(
         message_id=message_id, topic=question.get("topic") or question["text"], field=question.get("field")
     )
+    previous = next((r for r in state.get("responses", []) if r.get("message_id") == message_id), {})
+    if (
+        previous.get("result") == "skip"
+        and previous.get("clicked")
+        and status != "skip"
+        and previous["clicked"] == state["messages"][-1]["id"]
+    ):
+        raise ValueError("商家仅跳过了当前问题，请保持延后并改问其他基础主题")
     record.update(
-        revision=question.get("revision"), id=message_id, text=question["text"], scope=question.get("scope")
+        goal=question.get("goal"),
+        clicked=previous.get("clicked"),
+        revision=question.get("revision"),
+        id=message_id,
+        text=question["text"],
+        scope=question.get("scope"),
     )
     active = state.setdefault("open_questions", {})
+    for answer in state.get("answers", {}).values():
+        if answer.get("question_id") != message_id:
+            continue
+        if status == "answered" and answer["unresolved"]:
+            raise ValueError("还有未核实的补充，请先处理或澄清")
+        if status in ("skip", "na", "private", "unknown"):
+            answer["deferred"] = True
+        elif status == "answered":
+            answer["reviewed"] = True
     if status == "open":
         active[message_id] = record
     else:

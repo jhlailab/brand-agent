@@ -183,14 +183,14 @@ def _sensitive(field, value):
 
 def _quote(op, message):
     text = message.get("text", "")
-    quote = _clean(op.get("quote"), "当前消息的原话", 12000)
+    quote = _clean(op.get("quote"), "回答原话", 12000)
     if (
         message.get("role") != "user"
         or not message.get("id")
         or not isinstance(text, str)
         or quote not in text
     ):
-        raise ValueError("证据必须来自本轮商家原话")
+        raise ValueError("证据必须来自指定商家消息的原话")
     return quote
 
 
@@ -252,12 +252,20 @@ def _evidence_user(profile, op, message, field, value, scope):
     quote = _quote(op, message)
     exact = value in quote
     question = message.get("question") or {}
-    picked = value if value == quote and value in message.get("selected", []) and not message.get("supplement") else None
+    picked = (
+        value
+        if value == quote and value in message.get("selected", []) and not message.get("supplement")
+        else None
+    )
     clause = picked or _clause(message["text"], value if exact else quote)
     # A card supplies the subject only for its own literal choices, never for a supplement.
     contextual = (
-        picked and scope and scope == question.get("scope") and scope in question["text"]
-        and question.get("field") == field and question.get("atomic")
+        picked
+        and scope
+        and scope == question.get("scope")
+        and scope in question["text"]
+        and question.get("field") == field
+        and question.get("atomic")
         and not _DENIAL.search(question["text"].split("？")[0].split("?")[0])
     )
     if contextual:
@@ -273,6 +281,7 @@ def _evidence_user(profile, op, message, field, value, scope):
         raise ValueError("敏感信息需要明确肯定的原话")
     evidence = {"message_id": message["id"], "quote": quote}
     if message.get("question"):
+        evidence["question_id"] = message.get("reply_to") or message["question"].get("id")
         evidence["question"] = message["question"]["text"]
         evidence["selected"] = message.get("selected", [])
     return evidence, certain and not (message.get("selected") and _sensitive(field, value))
@@ -427,7 +436,11 @@ def _bind_scopes(profile, new_ids, message):
         value, scope = fact["value"], fact["scope"]
         context = value
         if message and fact["source"] == "user" and value in message["text"]:
-            context = ev["quote"] if ev["quote"] in message.get("selected", []) else _clause(message["text"], value)
+            context = (
+                ev["quote"]
+                if ev["quote"] in message.get("selected", [])
+                else _clause(message["text"], value)
+            )
         matches = _products_in(value, products) or _products_in(context, products)
         if not matches:
             continue

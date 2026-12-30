@@ -49,6 +49,9 @@ async def stream(messages, tools):
         temperature=0.15,
         max_tokens=3000,
     )
+    # With no usable initial evidence the caller offers just the question tool.
+    if len(tools) == 1 and tools[0]["function"]["name"] == "ask_merchant":
+        body["tool_choice"] = "required"
     if host.hostname == "api.deepseek.com":
         body["thinking"] = {"type": "disabled"}
     calls = {}

@@ -7,7 +7,7 @@ from time import monotonic
 
 import httpx
 
-from . import interactions, model, profile, prompt, search
+from . import answers, interactions, model, profile, prompt, search
 from .config import limits, public_config
 from .runs import record
 from .store import encode, message, view, merchant_text, uid
@@ -48,77 +48,185 @@ def unverified(text, initial):
 
 
 def patch(db, sid, args, user, seen):
-    """Reject stale decisions. Isolate independent adds so one bad quote needn't lose a whole message."""
+    """Keep the original batch validator. Only independent adds may succeed separately."""
     ops = args.get("operations")
-    if isinstance(ops, list):
-        for op in ops:
-            if not isinstance(op, dict):
-                continue
-            if (
-                op.get("op") == "edit"
-                and op.get("source", "user") == "user"
-                and isinstance(op.get("value"), str)
-                and op["value"] in user["text"]
-            ):
-                # Preserve the whole correction, including the original value or the field label.
-                op["quote"] = user["text"]
-            # Only the actual message, never a reconstructed model quote, can supply missing evidence.
-            if op.get("source", "user") == "user" and not op.get("quote"):
-                op["quote"] = user["text"]
     expected = args.get("expected_revision")
     if type(expected) is not int or expected != seen:
         raise profile.ConflictError("请按最新 revision 重新决策")
-    errors = []
-    with db.edit(sid, "agent.patch", errors=errors) as s:
+    if not isinstance(ops, list) or not 1 <= len(ops) <= 40 or not all(isinstance(op, dict) for op in ops):
+        raise ValueError("请提供 1 到 40 条操作")
+    outcomes = []
+    with db.edit(sid, "agent.patch", outcomes=outcomes) as s:
         p = s["profile"]
-        if isinstance(ops, list) and ops and user.get("applied"):
-            # A click already committed the exact facts. Treat duplicate confirmations as no-ops.
-            committed = [
-                f for f in p["facts"] if f["status"] == "confirmed" and f["field"] in user["applied"]
-            ]
-
-            def duplicate(op):
-                if not isinstance(op, dict):
-                    return False
-                return any(
-                    (op.get("op") == "confirm" and op.get("id") == f["id"])
-                    or (
-                        op.get("op") == "add"
-                        and op.get("source", "user") == "user"
-                        and op.get("field") == f["field"]
-                        and op.get("value") == f["value"]
-                        and (op.get("scope") or None) == f["scope"]
-                    )
-                    for f in committed
-                )
-
-            ops = [o for o in ops if not duplicate(o)]
-            if not ops:
-                return s, [], []
+        if p["revision"] != expected:
+            raise profile.ConflictError("请重新读取档案")
         sources = interactions.available_sources(s)
-        try:
-            changed = profile.apply(p, ops, expected, message=user, sources=sources)
-        except profile.ConflictError:
-            raise
-        except ValueError:
-            if not (
-                isinstance(ops, list)
-                and 1 < len(ops) <= 40
-                and all(
-                    isinstance(op, dict)
-                    and op.get("op") in ("add", "delete", "edit", "reject", "no_address")
-                    for op in ops
+        failed = set()
+        queue = []
+        independent = all(op.get("op") == "add" for op in ops)
+
+        for index, proposed in enumerate(ops):
+            op = dict(proposed)
+            row = dict(
+                index=index,
+                field=op.get("field"),
+                value=op.get("value"),
+                id=op.get("id"),
+                status="rejected",
+                saved=False,
+            )
+            outcomes.append(row)
+            try:
+                original = answers.evidence(s, op, user)
+                row["message_id"] = original["id"]
+                if op.get("source", "user") == "user":
+                    if not op.get("quote") or (
+                        op.get("op") == "edit"
+                        and isinstance(op.get("value"), str)
+                        and op["value"] in user["text"]
+                    ):
+                        op["quote"] = original["text"]
+                    # Older cards sometimes used the industry slot for a business question.
+                    question = original.get("question") or {}
+                    value = op.get("value")
+                    if (
+                        op.get("op") == "add"
+                        and op.get("field") == "industry"
+                        and interactions.answer_field(question) == "main_products"
+                        and isinstance(value, str)
+                        and value in original["text"]
+                        and (
+                            value in original.get("selected", [])
+                            or re.search(
+                                r"(?:也|还)?(?:有做|做|经营|提供|有).{0,8}" + re.escape(value),
+                                profile._clause(original["text"], value),
+                            )
+                        )
+                        and "行业" not in profile._clause(original["text"], value)
+                    ):
+                        row["requested_field"] = "industry"
+                        op["field"] = row["field"] = "main_products"
+                if op.get("op") == "add":
+                    field = op.get("field")
+                    if not isinstance(field, str) or field not in profile.FIELDS:
+                        raise ValueError("请核对事实归属")
+                    value = profile._clean(op.get("value"))
+                    scope = op.get("scope") or None
+                    if scope and not isinstance(scope, str):
+                        raise ValueError("业务归属须为文本")
+                    same = next(
+                        (
+                            f
+                            for f in profile._active(p, field)
+                            if profile._scoped_key(f["value"], f["scope"])
+                            == profile._scoped_key(value, scope)
+                            and f["status"] == "confirmed"
+                        ),
+                        None,
+                    )
+                    if same and op.get("source", "user") == "user":
+                        profile._quote(op, original)
+                        if value not in op["quote"]:
+                            raise ValueError("请按原文引用具体内容")
+                        row.update(status="existing", saved=True, id=same["id"], field=same["field"])
+                        continue
+                queue.append((op, original, row))
+            except (TypeError, ValueError) as exc:
+                row["reason"] = str(exc)
+                failed.add(index)
+
+        changed = []
+        if failed and not independent:
+            for _, _, row in queue:
+                row["reason"] = "关联操作尚未通过校验，未提交整组修改"
+        elif queue:
+
+            def commit(batch):
+                changed.extend(
+                    profile.apply(
+                        p,
+                        [o for o, _, _ in batch],
+                        p["revision"],
+                        message=batch[0][1],
+                        sources=sources,
+                    )
                 )
-            ):
-                raise
-            changed = []
-            for index, op in enumerate(ops):
+                for op, original, row in batch:
+                    target = next((f for f in p["facts"] if f["id"] == op.get("id")), None)
+                    if op.get("op") in ("add", "edit"):
+                        target = next(
+                            (
+                                f
+                                for f in p["facts"]
+                                if f["field"] == op.get("field", row["field"])
+                                and f["value"] == op.get("value")
+                                and (f.get("scope") == op.get("scope") or not op.get("scope"))
+                            ),
+                            target,
+                        )
+                    if target:
+                        row.update(
+                            id=target["id"],
+                            field=target["field"],
+                            value=target["value"],
+                            scope=target.get("scope"),
+                            status=target["status"],
+                            saved=True,
+                        )
+                    else:
+                        row.update(status="applied", saved=True)
+
+            def reject(batch, exc):
+                for op, original, row in batch:
+                    row["reason"] = str(exc)
+                    existing = [
+                        f
+                        for f in p["facts"]
+                        if f["id"] == op.get("id")
+                        or (
+                            f["field"] == op.get("field")
+                            and (f["field"] in profile.SINGLE or f["value"] == op.get("value"))
+                        )
+                    ]
+                    row["existing"] = [
+                        {k: f[k] for k in ("id", "field", "value", "status", "scope")} for f in existing
+                    ]
+
+            # Preserve single-revision batch semantics for all operations quoting the same turn.
+            if len({msg["id"] for _, msg, _ in queue}) == 1:
                 try:
-                    changed += profile.apply(p, [op], p["revision"], message=user, sources=sources)
+                    commit(queue)
+                except profile.ConflictError:
+                    raise
                 except ValueError as exc:
-                    errors.append({"index": index, "reason": str(exc)})
-            changed = list(dict.fromkeys(changed))
-    return s, changed, errors
+                    if not independent or len(queue) == 1:
+                        reject(queue, exc)
+                    else:
+                        for item in queue:
+                            try:
+                                commit([item])
+                            except ValueError as err:
+                                reject([item], err)
+            elif independent:
+                for item in queue:
+                    try:
+                        commit([item])
+                    except ValueError as exc:
+                        reject([item], exc)
+            else:
+                raise ValueError("历史补录请与本轮更正分别提交")
+        for item, op in zip(outcomes, ops):
+            answers.update(s, item, op, user)
+    return s, list(dict.fromkeys(changed)), [r for r in outcomes if not r["saved"]], outcomes
+
+
+def same_question(intro, question):
+    """Suppress a duplicated card heading, while keeping explanations and factual context."""
+
+    def key(v):
+        return re.sub(r"[，。！？、\s?！：:]", "", v)
+
+    return key(question) in key(intro) or key(intro) in key(question)
 
 
 def clarification(reasons, user, state):
@@ -167,7 +275,23 @@ async def lookup(db, sid, kind, query, city="", *, initial=False, site=None):
             raise ValueError("本次检索已有结果，请直接利用，不再重复调用")
     t = monotonic()
     if _reserve(db, sid, kind):
-        result = await search.search(kind, query, city, brand=brand)
+        if initial:
+            try:
+                # Bound each provider independently, keeping evidence from the faster one.
+                async with asyncio.timeout(18):
+                    result = await search.search(kind, query, city, brand=brand)
+            except (TimeoutError, httpx.HTTPError, OSError, ValueError, RuntimeError, KeyError, TypeError):
+                result = dict(
+                    kind=kind,
+                    provider="",
+                    status="error",
+                    query=query,
+                    city=city,
+                    sources=[],
+                    message="本次未能取得公开信息，可以继续聊。",
+                )
+        else:
+            result = await search.search(kind, query, city, brand=brand)
     else:
         result = dict(
             kind=kind,
@@ -215,36 +339,6 @@ def _track(db, sid, usage, seconds, reply, first_delta):
             s["usage"][k] += v
 
 
-def _opening(db, sid):
-    """Use the returned POI IDs, never a generated store name or an inferred address."""
-    with db.edit(sid, "search.match") as s:
-        place, card = interactions.discovery(s)
-        changed = []
-        if place:
-            before = set(interactions.pending_ids(s))
-            changed = interactions.prefill(s, place)
-            card = interactions.offer(s, set(interactions.pending_ids(s)) - before, first=True)
-    return s, card, changed
-
-
-def _search_note(s):
-    results = s["searches"][:2]
-    missing = [
-        "高德地图" if r["kind"] == "poi" else "网页检索"
-        for r in results
-        if r["status"] in ("error", "unavailable")
-    ]
-    if len(missing) == 2:
-        return "暂时无法访问高德地图和网页搜索，我们先从实际经营情况聊起。"
-    if missing:
-        return f"{missing[0]}暂时不可用。" + (
-            "" if any(r["sources"] for r in results) else "另一路没有找到匹配资料。"
-        )
-    if not any(r["sources"] for r in results):
-        return "暂时没有找到匹配的公开资料。"
-    return ""
-
-
 def _finish(db, sid, reply):
     with db.edit(sid, "reply") as s:
         reply["text"] = merchant_text(reply["text"])
@@ -260,11 +354,17 @@ def _finish(db, sid, reply):
         if answer.get("mode"):
             active = s.setdefault("open_questions", {})
             for mid, question in list(active.items()):
-                if question["text"] == answer["text"]:
+                if question["text"] == answer["text"] or (
+                    question.get("topic")
+                    and question["topic"] == answer.get("topic")
+                    and question.get("scope") == answer.get("scope")
+                    and question.get("field") == answer.get("field")
+                ):
                     active.pop(mid)
             active[answer["id"]] = {
-                k: answer.get(k) for k in ("id", "field", "topic", "text", "scope", "revision")
+                k: answer.get(k) for k in ("id", "field", "goal", "topic", "text", "scope", "revision")
             }
+        answers.finish(s, answer)
         s["messages"].append(answer)
     return view(s)
 
@@ -274,23 +374,17 @@ async def run(db, sid, user, initial):
         yield "status", {"message": "正在查找高德门店和公开网页…"}
         async for event in initial_search(db, sid, user["text"]):
             yield event
+        yield "initial.ready", {}
         user = {**user, "text": ""}  # The initial name isn't evidence for any additional fact.
     s = db.read(sid)
     card = None
-    if initial:
-        s, card, fields = _opening(db, sid)
-        if fields:
-            yield "profile.updated", dict(session=view(s), changed_fields=fields)
-    elif user.get("source_id") and not user.get("supplement"):
+    if not initial and user.get("source_id") and not user.get("supplement"):
         card = interactions.offer(
             s,
             [f["id"] for f in s["profile"]["facts"] if f["evidence"].get("source_id") == user["source_id"]],
             first=True,
         )
     if card:
-        if card.get("source_ids"):
-            card["text"] = "请先核对门店名称和经营地址，选中后确认即可。（单选）"
-        card["text"] = (_search_note(s) if initial else "") + card["text"]
         session = _finish(db, sid, card)
         yield "assistant.delta", {"text": card["text"]}
         yield "turn.completed", {"session": session}
@@ -307,12 +401,21 @@ async def run(db, sid, user, initial):
         ui["interrupted"] = True
         text = "服务暂时繁忙，消息已保留，稍后可以继续聊天。"
     else:
+        no_evidence = initial and not any(r["sources"] for r in s["searches"])
+        if initial:
+            # One matching name may supply candidates. The assistant still
+            # decides whether they are relevant enough to present right now.
+            with db.edit(sid, "search.match") as s:
+                place, _ = interactions.discovery(s)
+                fields = interactions.prefill(s, place) if place else []
+            if fields:
+                yield "profile.updated", dict(session=view(s), changed_fields=fields)
         messages = prompt.context(s, initial, ceiling)
         seen = s["profile"]["revision"]
         changed_any = bool(user.get("applied"))
 
         rejected = []
-
+        attempted = {}
         card = None
         for step in range(ceiling):
             left = ceiling - step
@@ -331,11 +434,30 @@ async def run(db, sid, user, initial):
             if sum(len(encode(m)) for m in messages) > 60000:
                 messages = prompt.context(state, initial, left)
             active_tools = [*prompt.TOOLS, prompt.ASK]
+            if initial:
+                # Opening already has both searches. Never ask a provider twice during setup.
+                active_tools = [
+                    tool
+                    for tool in active_tools
+                    if tool["function"]["name"] not in ("search_poi", "web_search")
+                ]
+                if not step and no_evidence:
+                    active_tools = [prompt.opening_question()]
+            if (
+                not step
+                and user.get("action") == "skip"
+                and not state.get("stopped")
+                and not state.get("collection_complete")
+            ):
+                # The click already deferred this question. A pure skip has no prose to interpret.
+                gap = prompt.coverage(state)
+                if any(gap["goals"][k] != "skip" for k in gap["remaining"]):
+                    active_tools = [prompt.ASK]
             if left == 1:
                 messages.append(
                     {
                         "role": "system",
-                        "content": "本轮最后一次调用。若仍有商家事实未处理，请调用写入工具；否则可自然答复或使用问题卡。",
+                        "content": "最后一步，先处理明确事实，写入时合并 next_question 或同一回复末尾调用 ask_merchant。不要只标记话题。尊重暂停、跳过和用户当前意图。",
                     }
                 )
             raw = ""
@@ -419,11 +541,18 @@ async def run(db, sid, user, initial):
                     and (not changed_any or rejected)
                     and user.get("action") != "manual"
                 ):
-                    text = (
-                        clarification(rejected, user, s)
-                        if rejected
-                        else "这次没有改动档案。你想调整哪一条？"
-                    )
+                    # A topic acknowledgement can share a reply with a useful answer.
+                    # Discard only the unverified claim, never redirect a skip to editing.
+                    text = "".join(
+                        part for part in re.split(r"(?<=[。！？\n])", text) if not unverified(part, initial)
+                    ).strip()
+                    if not text:
+                        if rejected:
+                            text = clarification(rejected, user, s)
+                        elif user.get("action") == "skip":
+                            text = "这题先放一放。"
+                        else:
+                            text = "刚才那条消息还在聊天里，档案暂时保留原来的内容。"
                 break
 
             intro_text = reply.get("content") or ""
@@ -465,6 +594,13 @@ async def run(db, sid, user, initial):
                     if fn in ("ask_merchant", "review_candidates") and call is not calls[-1]:
                         raise ValueError("交互卡须作为最后一个工具调用，一轮只展示一张")
                     if fn == "ask_merchant":
+                        if s.get("stopped"):
+                            raise ValueError("商家已暂停主动提问，请直接回应当前意图。")
+                        if no_evidence and (
+                            args.get("mode") not in ("single", "multi")
+                            or args.get("field") == "company_address"
+                        ):
+                            raise ValueError("还未查到可核实的主体，请就实际经营提出一个带具体选项的问题")
                         if len(calls) > 1 and (
                             not write_ok
                             or any(t["function"]["name"] in ("web_search", "search_poi") for t in calls)
@@ -487,18 +623,20 @@ async def run(db, sid, user, initial):
                             )
                         ):
                             intro = merchant_text(intro_text).strip()
-                            if intro and intro not in text:
+                            if intro and intro not in text and not same_question(intro, text):
                                 text = intro + "\n" + text
                         result = dict(displayed=True, question=text)
                     elif fn == "mark_topic":
                         with db.edit(sid, "topic") as s:
                             result = interactions.mark_topic(s, args.get("message_id"), args.get("status"))
+                            result["coverage"] = prompt.coverage(s)
+                            if not s.get("stopped") and result["coverage"]["remaining"]:
+                                result["guidance"] = (
+                                    "先回应商家。仍有目标，结合当前意图自然接回并优先展示选项，跳过时换一个话题。"
+                                )
                     elif fn == "set_collection":
-                        if type(args.get("paused")) != bool:
-                            raise ValueError("须指定暂停状态")
                         with db.edit(sid, "collection") as s:
-                            s["stopped"] = args["paused"]
-                        result = prompt.current(s)
+                            result = prompt.collection(s, user, args)
                     elif fn == "review_candidates":
                         if not isinstance(args.get("ids"), list) or not all(
                             isinstance(q, str) for q in args["ids"]
@@ -508,17 +646,38 @@ async def run(db, sid, user, initial):
                             s.get("deferred_reviews", [])
                         ):
                             raise ValueError("用户本轮已选择稍后核对，候选仍保留，请先处理当前意图")
-                        if not set(args["ids"]) <= set(interactions.pending_ids(s)):
+                        if (
+                            initial
+                            and args["ids"]
+                            and set(args["ids"])
+                            <= {
+                                src["id"]
+                                for src in interactions.available_sources(s)
+                                if src["kind"] == "poi"
+                            }
+                        ):
+                            # Only expose original POI labels and their matching IDs.
+                            _, candidates = interactions.discovery(s)
+                            if not candidates or not set(args["ids"]) <= set(candidates["source_ids"]):
+                                raise ValueError("请使用可消歧的真实门店，或用经营线索澄清主体")
+                            if not isinstance(args.get("text"), str) or not args["text"].strip():
+                                raise ValueError("请说明需要区分的商家")
+                            text = args["text"].strip()
+                            options = candidates["options"]
+                            ui = {"mode": "single", "source_ids": candidates["source_ids"]}
+                            result = dict(displayed=ui["source_ids"])
+                        elif not set(args["ids"]) <= set(interactions.pending_ids(s)):
                             raise ValueError("候选已变更，请以最新档案为准")
-                        card = interactions.offer(s, args["ids"])
-                        if not card:
-                            raise ValueError("没有这些待核对项")
-                        text = (
-                            args.get("text")
-                            if isinstance(args.get("text"), str) and args["text"].strip()
-                            else card["text"]
-                        )
-                        result = dict(displayed=card["review"])
+                        else:
+                            card = interactions.offer(s, args["ids"])
+                            if not card:
+                                raise ValueError("没有这些待核对项")
+                            text = (
+                                args.get("text")
+                                if isinstance(args.get("text"), str) and args["text"].strip()
+                                else card["text"]
+                            )
+                            result = dict(displayed=card["review"])
                     elif fn == "get_brand_profile":
                         s = db.read(sid)
                         result = prompt.current(s)
@@ -527,22 +686,28 @@ async def run(db, sid, user, initial):
                         if user.get("action") == "address" and user.get("applied"):
                             raise ValueError("已由商家提交地址，请使用最新档案")
                         yield "status", {"message": "正在把确认的内容写入档案…"}
-                        s, fields, errors = patch(db, sid, args, user, seen)
+                        signature = json.dumps(args.get("operations"), sort_keys=True, ensure_ascii=False)
+                        if signature in attempted:
+                            raise ValueError(
+                                "相同操作已经处理过。请利用前一次的结果，避免重写，先回应用户并承接原主题"
+                            )
+                        attempted[signature] = True
+                        s, fields, errors, outcomes = patch(db, sid, args, user, seen)
                         seen = s["profile"]["revision"]
                         if fields:
                             changed_any = True
                             yield "profile.updated", dict(session=view(s), changed_fields=fields)
-                        write_ok = bool(fields) and not errors
-                        if fields:
+                        write_ok = not errors and all(item["saved"] for item in outcomes)
+                        if write_ok and not any(a["unresolved"] for a in answers.unfinished(s)):
                             rejected.clear()
                         rejected.extend(e["reason"] for e in errors)
                         followup = args.get("next_question")
                         if (
                             isinstance(followup, dict)
                             and len(calls) == 1
-                            and fields
-                            and not errors
+                            and write_ok
                             and not rejected
+                            and not s.get("stopped")
                         ):
                             try:
                                 ui = interactions.question(followup, s)
@@ -552,10 +717,16 @@ async def run(db, sid, user, initial):
                                 text, options = ui.pop("text"), ui.pop("options")
                                 if followup.get("field") == "company_address":
                                     options, ui = [], {"mode": "address", "field": "company_address"}
-                        result = dict(changed=fields, errors=errors, latest=prompt.current(s))
+                        result = dict(
+                            changed=fields,
+                            errors=errors,
+                            outcomes=outcomes,
+                            unfinished_answers=answers.unfinished(s),
+                            latest=prompt.current(s),
+                        )
                         if text:
                             result["displayed"] = text
-                    elif fn in ("web_search", "search_poi") and left > 1:
+                    elif fn in ("web_search", "search_poi") and left > 1 and not initial:
                         kind = "web" if fn == "web_search" else "poi"
                         yield (
                             "status",
@@ -616,12 +787,18 @@ async def run(db, sid, user, initial):
             if not text or unverified(text, initial):
                 text = clarification(rejected, user, s)
 
-        if not text and changed_any and not rejected:
+        if (
+            not text
+            and changed_any
+            and not rejected
+            and not answers.unfinished(s)
+            and not user.get("supplement")
+        ):
             text = "刚才的修改已保存。"
         if not text:
-            text = "本轮还没处理完，你的消息已保留，可以继续聊。"
+            text = "这条回答已保留。刚才没能整理完，你接着说时我会先核对这条补充。"
             ui = {"interrupted": True}
-    if ui.get("mode") in ("single", "multi"):
+    if ui.get("mode") in ("single", "multi") and not ui.get("source_ids"):
         options = [opt for opt in options if merchant_text(opt) == opt]
         if not options:
             ui["mode"] = "free"

@@ -167,7 +167,7 @@ export async function api<T>(path: string, body?: unknown, method?: string): Pro
   return await response.json()
 }
 export type StreamEvent =
-  | { type: 'assistant.reset' | 'run.started', data: Record<string,unknown> }
+  | { type: 'assistant.reset' | 'initial.ready' | 'run.started', data: Record<string,unknown> }
   | { type: 'status' | 'error', data: { message: string } }
   | { type: 'search.completed', data: { search: Search } }
   | { type: 'profile.updated', data: { session: Session, changed_fields: Field[] } }

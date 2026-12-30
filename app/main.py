@@ -14,7 +14,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from contextlib import asynccontextmanager
 from .runs import Run
 from . import model
-from . import agent, interactions, profile, search
+from . import agent, answers, interactions, profile, search
 from .config import ROOT, public_config, setting
 from .store import Store, message, view
 
@@ -222,6 +222,7 @@ def create_app(path: Path | None = None):
                     s, body.text, body.action.model_dump() if body.action else None
                 )
                 s["messages"].append(user)
+                answers.begin(s, user)
             if s.get("last_run", {}).get("state") in ("failed", "cancelled") and not body.initial:
                 user["previous_state"] = s["last_run"]["state"]
             user["request_id"] = rid

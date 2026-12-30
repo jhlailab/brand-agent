@@ -16,6 +16,7 @@ const emit = defineEmits<{
   update: [data: Session, fields?: Field[]]
   busy: [value: boolean]
   refresh: []
+  ready: []
   settings: []
 }>()
 const text = ref('')
@@ -157,6 +158,7 @@ async function send(message = text.value, initial = false, action?: ReplyAction,
     await stream(props.session.id, message, call.signal, event => {
       if (event.type === 'run.started') received = true
       switch (event.type) {
+        case 'initial.ready': step.value='正在整理可能相关的经营信息…'; emit('ready'); break
         case 'status': step.value = event.data.message; break
         case 'assistant.reset': answer.value=''; break
         case 'assistant.delta': answer.value += event.data.text; break
@@ -183,6 +185,7 @@ async function send(message = text.value, initial = false, action?: ReplyAction,
     }
   } finally {
     if (received && props.session.messages.length>historyLength.value) selection.value = []
+    if (initial || resumeId) emit('ready')
     controller = undefined
     runId = ""
     busy.value = false
