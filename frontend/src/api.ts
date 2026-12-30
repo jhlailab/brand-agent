@@ -41,18 +41,21 @@ export interface Message {
   role: 'user' | 'assistant'
   text: string
   options?: string[]
-  mode?: 'single' | 'multi' | 'free'
+  mode?: 'address' | 'single' | 'multi' | 'free'
   revision?: number
   review?: string[]
   source_ids?: string[]
-  budget?: boolean
-  retry?: boolean
+  selected?: string[]
+  supplement?: string
+  reply_to?:string
+  action?:string
+
   at: string
 }
 export interface ReplyAction {
   message_id: string
   expected_revision: number
-  kind: 'confirm' | 'reject' | 'select' | 'skip' | 'none' | 'custom' | 'later' | 'private' | 'na' | 'edit' | 'extend' | 'retry'
+  kind: 'confirm' | 'reject' | 'select' | 'skip' | 'none' | 'custom' | 'later' | 'private' | 'na' | 'edit' | 'address'
   fact_ids?: string[]
   indices?: number[]
 }
@@ -100,10 +103,8 @@ export interface Config {
   web: string
   web_ready: boolean
   poi_ready: boolean
-  limits: Usage
 }
 export interface Session {
-  extra?: Record<string,number>
   paused?: boolean
   id: string
   name: string

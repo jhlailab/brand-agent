@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  ArrowUp, ChevronDown, CircleAlert, ExternalLink, Globe2, LoaderCircle, MapPin, RotateCw, Square, X,
+  ArrowUp, ChevronDown, CircleAlert, ExternalLink, Globe2, LoaderCircle, MapPin, Square, X,
 } from 'lucide-vue-next'
 import {
   stream, errorText, externalUrl, localTime, type Config, type Field, type Search, type Session,
   type ReplyAction, type ReplyIntent,
 } from './api'
-import Modal from './Modal.vue'
 import ReplyActions from './ReplyActions.vue'
+import AddressCard from './AddressCard.vue'
 
 const props = defineProps<{ session: Session; config?: Config }>()
 const emit = defineEmits<{
@@ -18,7 +18,6 @@ const emit = defineEmits<{
   settings: []
 }>()
 const text = ref('')
-const queue = ref(false)
 const pending = computed(() => props.session.facts.filter(f=>f.status==='pending').map(f=>f.id))
 const selection = ref<number[]>([])
 const latest = computed(() => props.session.messages.at(-1))
@@ -41,7 +40,11 @@ const searchLog = computed(() => {
   return [...saved, ...extra.value.filter(a => !saved.some(b => matching(a, b)))]
 })
 const offline = computed(() => props.config?.model_ready === false)
-const outOfBudget = computed(() => !!props.config && props.session.usage.model >= props.config.limits.model + (props.session.extra?.model || 0))
+
+function questionText(m:Session['messages'][number]){
+  if(m.role!=='assistant'||!m.options?.length||/（单选）|（可多选）/.test(m.text))return m.text
+  return m.text+(m.mode==='multi'?'（可多选）':'（单选）')
+}
 const disabled = computed(() => offline.value)
 const optimistic = computed(() => draft.value && props.session.messages.length <= historyLength.value)
 let controller: AbortController | undefined
@@ -73,7 +76,13 @@ function respond(intent: ReplyIntent, label = '') {
   const message = latest.value
   if (!message) return
   const action = { ...intent, message_id: message.id, expected_revision: props.session.revision }
-  queue.value = false
+
+
+  if(intent.kind==='address') {
+    const source=props.session.searches.flatMap(r=>r.sources).find(r=>r.id===intent.fact_ids?.[0])
+    send(source?'确认高德地址':label,false,action,label)
+    return
+  }
   if (intent.kind === 'select') {
     const choices = intent.indices?.map(i => message.options?.[i]).join('、')
     send(label, false, action, [choices, label].filter(Boolean).join('，'))
@@ -96,6 +105,7 @@ async function send(message = text.value, initial = false, action?: ReplyAction,
   follow = true
   busy.value = true
   emit('busy', true)
+
   let received = false
   try {
     await stream(props.session.id, message, call.signal, event => {
@@ -134,30 +144,23 @@ defineExpose({ start: () => send('', true) })
   <section class="pane chat" data-testid="chat" aria-label="品牌助手">
     <header class="pane-head row">
       <h2>品牌助手</h2>
-      <button v-if="pending.length" class="soft" :disabled="busy" @click="queue=true">待处理 {{ pending.length }} 项</button>
       <small v-if="session.paused">采集已暂停</small>
-      <button class="status-button" title="查看运行模式和调用次数" @click="emit('settings')">
-        <i :class="{ limited: !config?.model_ready || outOfBudget }"></i>
-        {{ !config ? '检查配置中' : offline ? '手动模式' : outOfBudget ? '可追加额度' : config.model }}<ChevronDown />
+      <button class="status-button" title="查看服务状态" @click="emit('settings')">
+        <i :class="{ limited: !config?.model_ready }"></i>
+        {{ !config ? '检查配置中' : offline ? '手动模式' : config.model }}<ChevronDown />
       </button>
     </header>
-    <Modal v-if="queue" title="待处理资料" @close="queue=false">
-      <ReplyActions v-if="latest" :key="session.revision" v-model:selection="selection" :session="session"
-        :message="{...latest,review:pending,options:[],mode:undefined}" @respond="respond" />
-      <p v-if="!pending.length">已核对完毕</p>
-    </Modal>
     <div ref="transcript" class="transcript scroll" @scroll="checkScroll">
       <div class="conversation">
         <template v-for="(message, index) in session.messages" :key="message.id">
-          <div class="message" :class="message.role">
+          <div v-if="index!==0 || message.role!=='user'" class="message" :class="message.role">
             <img v-if="message.role === 'assistant'" src="/mark.svg" alt="助手">
             <div class="message-content">
               <p v-if="message.role === 'user'">{{ message.text }}</p>
-              <p v-else><template v-for="(chunk, i) in message.text.split(/(\*\*[^*\n]+\*\*)/g)" :key="i"><strong v-if="i % 2">{{ chunk.slice(2, -2) }}</strong><template v-else>{{ chunk }}</template></template></p>
-              <small v-if="message.role==='assistant' && (message.mode || message.options?.length) && (index!==session.messages.length-1 || message.revision!==session.revision)" class="muted">此问题已失效</small>
+              <p v-else><template v-for="(chunk, i) in questionText(message).split(/(\*\*[^*\n]+\*\*)/g)" :key="i"><strong v-if="i % 2">{{ chunk.slice(2, -2) }}</strong><template v-else>{{ chunk }}</template></template></p>
+              <AddressCard v-if="index===session.messages.length-1 && !busy && (message.mode==='address'||message.source_ids?.length)" :session="session" @update="emit('update',$event)" @respond="respond" />
               <ReplyActions v-if="message.role === 'assistant' && index === session.messages.length - 1 && !busy"
-                :key="message.id+session.revision" v-model:selection="selection" :session="session" :message="message"
-                @respond="respond" @custom="input?.focus()" @resume="send('继续完善')" />
+                :key="message.id+session.revision" v-model:selection="selection" :session="session" :message="{...message,review:pending.length ? pending : undefined}" @respond="respond" /> />
             </div>
           </div>
           <div v-if="index === 0 && searchLog.length" class="searches">
@@ -183,19 +186,12 @@ defineExpose({ start: () => send('', true) })
     <div class="chat-bottom">
       <div v-if="warning" class="warn row" role="alert">
         <CircleAlert /><span>{{ warning }}</span>
-        <button class="icon" title="重新读取档案" @click="emit('refresh')"><RotateCw /></button>
         <button class="icon" title="关闭提示" @click="warning = ''"><X /></button>
       </div>
-      <div v-if="!busy && latest?.role==='assistant'" class="row">
-        <button v-if="latest.budget || outOfBudget" class="soft" @click="respond({kind:'extend'},'追加额度')">追加 {{config?.limits.model}} 次模型、{{config?.limits.web}} 次网页、{{config?.limits.poi}} 次地图调用（按量计费）</button>
-        <button v-else-if="latest.retry" class="soft" @click="respond({kind:'retry'},'重试')">重试本轮</button>
-      </div>
-      <button v-if="!busy && latest?.role==='user' && outOfBudget" class="soft" @click="respond({kind:'extend'},'追加额度')">追加一组调用额度（按量计费）</button>
-      <button v-else-if="!busy && latest?.role==='user'" class="soft" @click="respond({kind:'retry'},'重试')">继续处理上一条消息</button>
       <form class="composer" :class="{ disabled: disabled && !busy }" @submit.prevent="submit">
         <textarea v-model="text" ref="input" rows="1" data-testid="chat-input" aria-label="输入消息"
           :disabled="disabled && !busy" :maxlength="16000" @keydown="enter"
-          :placeholder="offline ? '未配置对话模型，可手动编辑品牌资料' : outOfBudget ? '可继续发送，追加额度后处理' : '输入任何想补充的信息…'" />
+          :placeholder="offline ? '未配置对话模型，可手动编辑品牌资料' : '可以回答问题，也可以直接提问或修改资料…'" />
         <button v-if="busy" type="button" class="primary icon send" aria-label="停止" title="停止"
           @click="controller?.abort()"><Square fill="currentColor" /></button>
         <button v-else class="primary icon send" aria-label="发送" title="发送" data-testid="send"
@@ -237,3 +233,6 @@ defineExpose({ start: () => send('', true) })
     </Modal>
   </section>
 </template>
+<style scoped>
+.pane-head{gap:6px;flex-wrap:wrap;height:auto;min-height:60px}
+</style>

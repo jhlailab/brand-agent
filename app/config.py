@@ -22,9 +22,9 @@ def limit(key: str, default: int) -> int:
 
 def limits():
     return {
-        "model": limit("MAX_MODEL_CALLS", 20),
-        "web": limit("MAX_WEB_SEARCHES", 3),
-        "poi": limit("MAX_POI_SEARCHES", 2),
+        "model": limit("HOURLY_MODEL_CALLS", 240),
+        "web": limit("HOURLY_WEB_SEARCHES", 60),
+        "poi": limit("HOURLY_POI_SEARCHES", 90),
         "turn": limit("MAX_TURN_CALLS", 4),
     }
 

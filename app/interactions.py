@@ -3,7 +3,7 @@
 import re
 
 from . import profile
-from .config import limits
+
 from .search import _norm
 from .store import message
 
@@ -144,31 +144,74 @@ def respond(s, text, action):
     if not action:
         action = _affirmative(text, prev, p)
     if not action:
-        return message("user", text), []
+        free=message("user",text)
+        if prev.get("role")=="assistant":
+            free["reply_to"]=prev["id"]
+            if prev.get("mode"):
+                free["in_context_of"]=prev["text"]
+        return free, []
     kind = action["kind"]
-    if (
-        prev["role"] != "assistant"
-        and kind not in ("retry", "extend", "confirm", "edit", "reject", "later")
-    ) or (clicked and (action["message_id"] != prev["id"] or action["expected_revision"] != p["revision"])):
+    if (prev["role"] != "assistant" and kind not in ("confirm", "edit", "reject", "later")) or (
+        clicked and (action["message_id"] != prev["id"] or action["expected_revision"] != p["revision"])
+    ):
         raise profile.ConflictError("问题已更新，请按最新档案操作")
-    if kind == "extend":
-        extra = s.setdefault("extra", {})
-        for k in ("model", "web", "poi"):
-            extra[k] = extra.get(k, 0) + limits()[k]
-        last = next((m for m in reversed(s["messages"]) if m["role"] == "user"), prev)
-        if prev.get("retry") or prev["role"] == "user":
-            return {**last, "retrying": True}, []
-        return message("user", "已同意追加额度，请继续"), []
-    if kind == "retry":
-        last = next(m for m in reversed(s["messages"]) if m["role"] == "user")
-        return {**last, "retrying": True}, []
     if (
         kind in ("skip", "na", "private", "none", "custom", "select")
         and prev.get("revision", p["revision"]) != p["revision"]
     ):
         raise profile.ConflictError("问题已过期，请重新提问")
     changed = []
-    if kind == "edit":
+    if kind == "address":
+        ids = action["fact_ids"]
+        place = next(
+            (
+                x
+                for x in available_sources(s)
+                if ids == [x["id"]] and x["kind"] == "poi" and x.get("poi_id") and x.get("address")
+            ),
+            None,
+        )
+        if ids and not place:
+            raise profile.ConflictError("该门店地址已过期，请重新搜索")
+        value = place["address"] if place else text
+        if not value:
+            raise ValueError("请选择门店或填写实际地址")
+        user = message(
+            "user", ("确认高德门店 " + place["title"] + "，" if place else "确认经营地址为") + value
+        )
+        existing = profile._confirmed(p, "company_address")
+        op = (
+            dict(op="edit", id=existing[0]["id"], value=value)
+            if existing
+            else dict(op="add", field="company_address", value=value)
+        )
+        changed = profile.apply(p, [op], p["revision"])
+        fact = profile._confirmed(p, "company_address")[0]
+        if not changed:
+            p["revision"] += 1
+        if place:
+            if place.get("name_match") in ("exact", "contains"):
+                p["selected_source_id"] = place["id"]
+            else:
+                p.pop("selected_source_id", None)
+            fact.update(
+                source="poi",
+                evidence=dict(
+                    source_id=place["id"],
+                    title=place["title"],
+                    poi_id=place["poi_id"],
+                    url=place["url"],
+                    at=place["at"],
+                    quote=value,
+                    confirmation=dict(message_id=user["id"], via="address_card"),
+                ),
+            )
+            user["source_id"] = place["id"]
+        else:
+            p.pop("selected_source_id", None)
+            fact["evidence"].update(message_id=user["id"], quote=value)
+        changed = ["company_address"]
+    elif kind == "edit":
         ids = action["fact_ids"]
         if len(ids) != 1 or ids[0] not in pending_ids(s):
             raise profile.ConflictError("候选已失效")
@@ -255,6 +298,8 @@ def respond(s, text, action):
             raise ValueError("请从当前问题中选择有效选项")
         if prev.get("revision", p["revision"]) != p["revision"]:
             raise profile.ConflictError("档案刚刚修改过，请继续对话或要求重新提问")
+        if prev.get("mode") == "single" and len(indices) > 1:
+            raise ValueError("请只选择一项")
         labels = [opts[i] for i in indices]
         if len(labels) > 1 and any(
             re.fullmatch(r"没有|都没有|不适用|以上都不是|无|均无|都不做|都不提供", v) for v in labels
@@ -265,6 +310,8 @@ def respond(s, text, action):
         user = message("user", "、".join(labels) + ("。" + text if text else ""))
         user["selected"] = labels
         user["supplement"] = text
+        if prev.get("mode") == "single" and len(indices) > 1:
+            raise ValueError("这道问题只能选择一项")
         if prev.get("source_ids"):
             source_id = prev["source_ids"][indices[0]]
             place = next((src for src in available_sources(s) if src["id"] == source_id), None)
@@ -291,8 +338,37 @@ def respond(s, text, action):
                     for f in p["facts"]:
                         if f["id"] in ids:
                             f["evidence"]["confirmation"] = dict(message_id=user["id"], via="store_choice")
+        elif (
+            prev.get("field") in ("main_products", "industry", "target_customers")
+            and str(prev.get("scope") or "").strip() in ("", "无", "全店", "全品牌", "通用")
+            and not text
+            and not re.search(r"哪款|哪种产品的|针对|其中|仅限|是否|有没有|哪一项业务", prev["text"])
+        ):
+            field = prev["field"]
+            for v in labels:
+                if (
+                    profile._sensitive(field, v)
+                    or profile._DENIAL.search(v)
+                    or re.fullmatch(r"是|是的|对|好|有|没有|否|都行|其他|同意|确认|按需|以上都不是", v)
+                    or re.search(r"仅|只限|须|起订|不含|[？?，。；]|(?:元|折|年|小时)$", v)
+                    or FALLBACK.fullmatch(v)
+                    or re.search(r"承诺|资质|保证|专利|认证|资深|获奖|授权|免费|全国|首家|上门", v)
+                ):
+                    continue
+
+                try:
+                    changed += profile.apply(
+                        p,
+                        [dict(op="add", field=field, value=v, quote=v, source="user")],
+                        p["revision"],
+                        message=user,
+                    )
+                except ValueError:
+                    continue
     else:
         raise ValueError("不支持的回答方式")
+    if kind=="select":
+        user["unprocessed"]=[v for v in labels if not any(f["value"]==v and f["status"]=="confirmed" for f in p["facts"])]
     if prev.get("mode") and kind in ("select", "skip", "none", "custom", "na", "private"):
         user["question"] = {
             k: prev[k] for k in ("text", "topic", "mode", "options", "field", "scope") if k in prev
@@ -308,6 +384,13 @@ def respond(s, text, action):
         )
     user.update(action=kind, reply_to=prev["id"], applied=list(dict.fromkeys(changed)))
     return user, user["applied"]
+
+
+def is_address(text):
+    return bool(
+        re.search(r"地址|门牌|具体位置|经营地点|门店位置|门店在哪|哪家门店|哪一家店|哪家分店", text)
+        and re.search(r"[?？]|点选|点击|选择|选中|核对|确认|填写|请提供", text)
+    )
 
 
 def question(args, state):
@@ -330,7 +413,7 @@ def question(args, state):
         if not isinstance(item, str):
             continue
         item = item.strip()
-        if 0 < len(item) <= 70 and item not in options and not FALLBACK.fullmatch(item):
+        if 0 < len(item) <= 70 and item not in options and not FALLBACK.fullmatch(item) and not re.fullmatch("不适用|不方便透露|以上都不是|不便透露|不方便透露.*|不方便说|不想说",item):
             options.append(item)
     field = args.get("field")
     if not isinstance(field, str) or field not in DIRECT or mode == "free":
@@ -351,6 +434,12 @@ def question(args, state):
             for opt in options
         ):
             field = None
+    if mode == "free" and (
+        args.get("exact_input") is not True or field in DIRECT or args.get("field") in DIRECT
+    ):
+        raise ValueError(
+            "普通经营问题请用 single 或 multi 给出具体可选答案。特殊精确输入须指定 exact_input"
+        )
     if mode != "free" and not options:
         raise ValueError("请给出紧扣问题的非敏感、具体回答选项")
     meta = {k: str(args.get(k) or "")[:300] for k in ("topic", "purpose", "grounding", "reason", "scope")}

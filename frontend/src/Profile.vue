@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import {
   Info, Plus, PencilLine, Trash2, ExternalLink, X,
-  Building2, Shapes, MapPin, PackageOpen, Sparkles, AlignLeft, Wallet, Users, Target, ChevronDown,
+  Building2, Shapes, MapPin, PackageOpen, Sparkles, AlignLeft, Wallet, Users, Target,
 } from 'lucide-vue-next'
 import {
   fields, labels, limits, single, sourceLabels, localTime, externalUrl, ApiError, errorText,
@@ -23,6 +23,7 @@ const prompts: Record<Field, string> = {
   target_customers: '输入常见客户群体或使用场景',
   brand_positioning: '用一句话介绍你的品牌',
 }
+const editing=ref(false)
 const rows = computed(() => fields.map((field, i) => {
   const facts = props.session.facts.filter(fact => fact.field === field && fact.status === "confirmed")
   const confirmed = facts.some(f => f.status === 'confirmed')
@@ -34,11 +35,6 @@ const rows = computed(() => fields.map((field, i) => {
     issue: props.session.export.missing_required.includes(field),
   }
 }).sort((a, b) => Number(a.empty) - Number(b.empty)))
-const showEmpty = ref(false)
-const emptyRows = computed(() => rows.value.filter(r => r.empty))
-const emptyRequired = computed(() => emptyRows.value.filter(r => r.required).length)
-const count = computed(() => rows.value.filter(r => r.confirmed).length)
-const requiredCount = computed(() => rows.value.filter(r => r.required && !r.issue).length)
 const sources = computed(() => new Map(props.session.searches.flatMap(s => s.sources.map(f => [f.id, f] as const))))
 const popup = ref<'edit' | 'source' | 'remove' | 'noAddress' | ''>('')
 const picked = ref<Fact>()
@@ -111,14 +107,7 @@ function submit() {
     <header class="pane-head">
       <div class="row">
         <h2>品牌资料</h2>
-        <div class="row">
-          <span class="confirmed-progress">已确认 <b>{{ count }}</b> / 9</span>
-        </div>
-      </div>
-      <div class="row progress-row">
-        <div class="progress" role="progressbar" aria-label="必填完成" :aria-valuenow="requiredCount"
-          aria-valuemin="0" aria-valuemax="5"><i v-for="i in 5" :key="i" :class="{ filled: i <= requiredCount }" /></div>
-        <span>必填完成 {{ requiredCount }}/5</span>
+        <button class="soft" data-testid="toggle-edit" :aria-pressed="editing" @click="editing=!editing"><PencilLine v-if="!editing"/>{{ editing?'完成编辑':'编辑' }}</button>
       </div>
     </header>
     <div class="profile-scroll scroll">
@@ -126,25 +115,19 @@ function submit() {
         <span>{{ warning }}</span><button aria-label="关闭" class="icon" @click="warning = ''"><X /></button>
       </div>
       <template v-for="r in rows" :key="r.field">
-        <button v-if="r.field === emptyRows[0]?.field" class="empty-toggle" data-testid="toggle-empty"
-          :aria-expanded="showEmpty" :aria-controls="emptyRows.map(item => 'field-' + item.field).join(' ')"
-          @click="showEmpty = !showEmpty">
-          未填写 {{ emptyRows.length }} 项
-          <span v-if="emptyRequired">其中 {{ emptyRequired }} 项必填</span>
-          <ChevronDown />
-        </button>
-        <article v-show="!r.empty || showEmpty" :id="'field-' + r.field" class="field" :data-field="r.field"
+        <article v-if="r.facts.length" :id="'field-' + r.field" class="field" :data-field="r.field"
           :class="{ changed: changed.includes(r.field) }">
           <div class="field-label">
-            <component :is="r.icon" />{{ labels[r.field] }}<span v-if="r.required" aria-label="必填">*</span>
+            <component :is="r.icon" />{{ labels[r.field] }}
           </div>
           <div class="field-content">
             <div v-for="f in r.facts" :key="f.id" class="fact">
               <div class="fact-line">
-                <button class="fact-value" :aria-label="'编辑' + f.value" @click="open('edit', r.field, f)">
+                <span v-if="!editing" class="preview-value"><span v-if="f.scope" class="scope">{{f.scope}}</span>{{f.value}}</span>
+                <button v-else class="fact-value" :aria-label="'编辑' + f.value" @click="open('edit', r.field, f)">
                   <span v-if="f.scope" class="scope">{{ f.scope }}</span>{{ f.value }}
                 </button>
-                <div class="actions">
+                <div v-if="editing" class="actions">
                   <button class="icon" data-testid="edit" title="编辑" :aria-label="'编辑' + labels[r.field]"
                     @click="open('edit', r.field, f)"><PencilLine /></button>
                   <button class="icon remove" data-testid="delete" :title="'删除'"
@@ -152,19 +135,17 @@ function submit() {
                     @click="open('remove', r.field, f)"><component :is="Trash2" /></button>
                 </div>
               </div>
-              <div class="meta">
+              <div v-if="f.source==='web' || f.source==='poi'" class="meta">
                 <button title="查看资料来源" @click="open('source', r.field, f)">{{ sourceLabels[f.source] }}<Info /></button>
               </div>
             </div>
-            <div v-if="r.noAddress" class="note">暂无实体地址，GEO 要求经营地址</div>
-            <div v-if="r.canAdd" class="field-add">
+
+            <div v-if="editing && r.canAdd" class="field-add">
               <button data-testid="add" :aria-label="'添加' + labels[r.field]" :title="'添加' + labels[r.field]"
                 @click="open('edit', r.field)">
-                <span v-if="r.empty">未填写</span>
-                <span v-else>添加{{ r.field === 'company_address' ? '真实地址' : '' }}</span><Plus />
+                <span>添加{{ r.field === 'company_address' ? '真实地址' : '' }}</span><Plus />
               </button>
             </div>
-            <div v-if="r.confirmed && r.issue" class="note">{{ session.export.issues.find(s => s.includes(labels[r.field])) }}</div>
           </div>
         </article>
       </template>
@@ -220,6 +201,11 @@ function submit() {
 </template>
 
 <style scoped>
+.preview-value{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.75;color:var(--text);min-width:0}
+.pane-head .row{justify-content:space-between}
+.pane-head .soft{display:flex;align-items:center;gap:6px}
+.pane-head .soft svg{width:15px;height:15px}
+
 .empty-toggle {
   display: flex;
   align-items: center;

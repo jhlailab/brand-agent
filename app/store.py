@@ -1,9 +1,10 @@
 """Small local snapshots. Never hold a SQLite transaction across a network await."""
 
+import re
 import json
 import sqlite3
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import timedelta, datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -26,11 +27,41 @@ def message(role, text, options=None):
     return dict(id=uid(), role=role, text=text, at=now(), options=options or [])
 
 
+def merchant_text(text):
+    text = re.sub(
+        r"(?m)^.*(?:额度|调用上限|模型调用|调用模型|还可调用|剩余.*次|还可使用.{0,8}次|必填.{0,6}项|工具调用失败|本轮剩余).*$",
+        "",
+        text,
+    )
+    text = re.sub(r"(?:这次回答还没有写进档案。|本轮没有写入新的资料。|自动采集已达上限[^。]*。)", "", text)
+    text = re.sub(
+        r"(?:剩余网页检索|还可调用模型|还可调用对话模型|追加额度|本轮已达调用上限|这次回答还没有写进档案。|还需补充\d+项必填)[^\n。]*[。]?",
+        "",
+        text,
+    )
+    text = re.sub(
+        r"(?m)^.*(?:还剩.{0,12}次|上限已达|还能调用|剩余(?:网页|地图|模型)|调用次数|按量计费|必填项|请补充所属行业；|仍可手动编辑|这次回答还没有写进档案|本轮已达调用上限).*$",
+        "",
+        text,
+    )
+    text = re.sub(
+        r"(?m)^[^\n]*(?:还可调用|调用模型|追加额度|按量计费|必填完成|已达调用上限|剩余网页|还可使用模型|还差.{0,5}项必填|模型.{0,10}次(?:、|，|。|$)|未写入的信息|还没有写进档案)[^\n]*$",
+        "",
+        text,
+    )
+    return text.strip() or "资料已保留，可以继续聊天。"
+
+
 def view(state):
     p = state["profile"]
     result = profile.export_profile(p)
     return {
-        **{k: state[k] for k in ("id", "updated_at", "messages", "searches", "usage")},
+        **{k: state[k] for k in ("id", "updated_at", "searches", "usage")},
+        "messages": [
+            {**m, "text": merchant_text(m["text"])} if m["role"] == "assistant" else m
+            for m in state["messages"]
+            if not m["text"].startswith("已同意追加额度")
+        ],
         **{k: p[k] for k in ("revision", "facts", "no_address")},
         "name": result["payload"]["name"] or "未命名品牌",
         "export": result,
@@ -63,6 +94,21 @@ class Store:
                     "SELECT id,updated_at,name,compatible FROM sessions ORDER BY updated_at DESC,rowid DESC"
                 )
             ]
+
+    def delete(self, sid):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("DELETE FROM sessions WHERE id=?", (sid,)).rowcount:
+                raise LookupError(sid)
+            db.execute("DELETE FROM actions WHERE session_id=?", (sid,))
+
+    def recent_requests(self, sid, key):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute(
+                """SELECT count(*) FROM actions WHERE session_id=? AND event='request'
+                AND at>=? AND json_extract(detail,'$.kind')=?""",
+                (sid, (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(), key),
+            ).fetchone()[0]
 
     def create(self, name):
         s = dict(

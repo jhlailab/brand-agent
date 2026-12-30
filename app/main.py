@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import agent, interactions, profile
+from . import agent, interactions, profile, search
 from .config import ROOT, public_config, setting
 from .store import Store, encode, view
 
@@ -35,9 +35,8 @@ class Action(Input):
         "na",
         "custom",
         "edit",
-        "extend",
+        "address",
         "later",
-        "retry",
     ]
     expected_revision: int = Field(strict=True, ge=1)
     message_id: str = Field(min_length=1, max_length=64)
@@ -87,7 +86,9 @@ def create_app(path: Path | None = None):
 
     @app.get("/api/config")
     async def config():
-        return public_config()
+        public = public_config()
+        public.pop("limits", None)
+        return public
 
     @app.get("/api/sessions")
     async def sessions():
@@ -96,6 +97,38 @@ def create_app(path: Path | None = None):
     @app.post("/api/sessions", status_code=201)
     async def create(body: New):
         return store.create(body.name)
+
+    @app.post("/api/sessions/{sid}/places")
+    async def places(sid: str, body: New):
+        if sid in running:
+            raise HTTPException(409, "请等助手回复后再查询。")
+        state = store.read(sid)
+        for previous in reversed(state["searches"]):
+            if (
+                previous["kind"] == "poi"
+                and previous["query"] == body.name
+                and previous["status"] == "success"
+                and not previous.get("city")
+                and all(x["id"] not in state.get("rejected_sources", []) for x in previous["sources"])
+            ):
+                return {"session": view(state), "result": previous}
+        running.add(sid)
+        try:
+            if not agent._reserve(store, sid, "poi"):
+                raise HTTPException(429, "地图现在比较忙，可稍后重试或直接输入地址。")
+            result = await search.search("poi", body.name, brand=state["messages"][0]["text"], manual=True)
+            with store.edit(sid, "address.lookup") as state:
+                state["searches"].append(result)
+            return {"session": view(state), "result": result}
+        finally:
+            running.discard(sid)
+
+    @app.delete("/api/sessions/{sid}")
+    async def delete(sid: str):
+        if sid in running:
+            raise HTTPException(409, "助手正在回复，请等本轮结束再删除。")
+        store.delete(sid)
+        return {"deleted": sid}
 
     @app.get("/api/sessions/{sid}")
     async def read(sid: str):

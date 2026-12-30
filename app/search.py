@@ -136,7 +136,7 @@ def _norm(value: str) -> str:
     return re.sub(r"\s+", "", normalize("NFKC", value).casefold())
 
 
-def _poi(row: dict, brand: str) -> dict | None:
+def _poi(row: dict, brand: str, manual=False) -> dict | None:
     name = _text(row.get("name"), 160)
     poi_id = row.get("id")
     if (
@@ -147,10 +147,12 @@ def _poi(row: dict, brand: str) -> dict | None:
     ):
         return None
     target, title = _norm(brand), _norm(name)
-    if target in title:
+    if target and target in title:
         match = "exact" if title == target else "contains"
     elif len(target) >= 4 and target.endswith("店") and target[:-1] in title:
         match = "near"
+    elif manual:
+        match = "other"
     else:
         return None
     province, city, district, street, category = (
@@ -206,7 +208,7 @@ def _web(row: dict, brand: str) -> dict | None:
     }
 
 
-async def search(kind: str, query: str, city: str = "", *, brand: str = "") -> dict:
+async def search(kind: str, query: str, city: str = "", *, brand: str = "", manual: bool = False) -> dict:
     """Return one independent result. The caller budgets each invocation before making it."""
     provider = "amap" if kind == "poi" else (_env("WEB_PROVIDER").lower() or "opensearch")
     result = {
@@ -235,16 +237,16 @@ async def search(kind: str, query: str, city: str = "", *, brand: str = "") -> d
             if not response.is_success:
                 return {
                     **result,
-                    "message": f"{label}请求失败（HTTP {response.status_code}），可继续对话。",
+                    "message": f"{label}暂时无法访问，请稍后重试。",
                 }
             data = response.json()
         if data.get("error") or data.get("errors"):
-            return {**result, "message": f"{label}返回错误，请检查授权与额度。"}
+            return {**result, "message": f"{label}返回错误，请稍后再试或直接补充。"}
         if provider == "amap":
             if str(data.get("status")) != "1":
                 code = str(data.get("infocode", ""))
                 code = f"（{code}）" if re.fullmatch(r"\d{5}", code) else ""
-                return {**result, "message": f"高德查询失败{code}，请检查授权与额度。"}
+                return {**result, "message": f"高德查询失败{code}，请稍后再试或直接补充。"}
             rows = data.get("pois")
         elif provider == "opensearch":
             rows = data["result"]["search_result"]
@@ -255,7 +257,11 @@ async def search(kind: str, query: str, city: str = "", *, brand: str = "") -> d
         at = datetime.now(UTC).isoformat()
         found = {}
         for row in rows[:5]:
-            source = (_poi if kind == "poi" else _web)(row, brand.strip() or query)
+            source = (
+                _poi(row, brand.strip() or query, manual)
+                if kind == "poi"
+                else _web(row, brand.strip() or query)
+            )
             if source and source["url"] not in found:
                 found[source["url"]] = dict(id=uuid4().hex[:12], at=at, kind=kind, **source)
         result.update(sources=list(found.values()), returned_count=len(rows))

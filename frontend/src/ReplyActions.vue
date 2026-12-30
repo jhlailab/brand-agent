@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Check, ChevronRight, ExternalLink, Globe2, MapPin, PencilLine, ShieldCheck } from 'lucide-vue-next'
+import { Check, ExternalLink, Globe2, MapPin, PencilLine, ShieldCheck } from 'lucide-vue-next'
 import {
   externalUrl, labels, single, sourceLabels, type Fact, type Message, type ReplyIntent, type Session,
 } from './api'
@@ -9,18 +9,16 @@ const props = defineProps<{ message: Message; session: Session }>()
 const selection = defineModel<number[]>('selection', { required: true })
 const emit = defineEmits<{
   respond: [intent: ReplyIntent, label?: string]
-  resume: []
-  custom: []
 }>()
 const partial = ref('')
 const checked = ref<string[]>([])
-const multiple = ref(props.message.mode==='multi')
-const multi = computed(() => multiple.value)
+
+const multi = computed(() => props.message.mode==='multi')
 const custom = ref('')
 const expanded = ref(props.message.mode==='free')
 const editing = ref('')
 const corrected = ref('')
-const none = ref(false)
+
 function revise(f:Fact) {
   editing.value=f.id
   corrected.value=f.value
@@ -32,10 +30,10 @@ function submit() {
   const extra=custom.value.trim()
   if(selection.value.length) emit('respond',{kind:'select',indices:selection.value},extra)
   else if(extra) emit('respond',{kind:'custom'},extra)
-  else if(none.value) emit('respond',{kind:'none'},'以上都不是')
+
 }
 const stale = computed(() => props.message.revision !== undefined && props.message.revision !== props.session.revision)
-const choices = computed(() => stale.value ? [] : props.message.options ?? [])
+const choices = computed(() => stale.value || props.message.source_ids?.length ? [] : props.message.options ?? [])
 
 // Review only IDs that the assistant actually displayed. A left-pane edit can retire a fact
 // without changing the last message, so derive the permitted set from the live session.
@@ -71,7 +69,6 @@ const groups = computed(() => {
   })
 })
 const canSkip = computed(() => groups.value.length || choices.value.length || (!stale.value && props.message.mode))
-const canResume = computed(() => !canSkip.value && !props.message.retry && !props.message.budget && (stale.value || props.session.paused || props.message.review?.length || !props.session.export.compatible))
 function editSelection(key: string) {
   partial.value = key
   checked.value = []
@@ -83,7 +80,7 @@ function review(kind: 'confirm' | 'reject', facts: Fact[], label: string) {
   if (facts.length) emit('respond', { kind, fact_ids: facts.map(f => f.id) }, label)
 }
 function choose(index: number) {
-  none.value=false
+
   const picked = new Set(multi.value && !exclusive(choices.value[index]!) ? selection.value.filter(i=>!exclusive(choices.value[i]!)) : [])
   if (!multi.value && selection.value[0]===index) { selection.value=[]; return }
   if (picked.has(index)) picked.delete(index)
@@ -161,8 +158,7 @@ function choose(index: number) {
 
   <div v-if="canSkip" class="choice-area">
     <template v-if="choices.length">
-      <span class="hint">{{multi?'多选':'单选'}}</span>
-      <button v-if="!message.source_ids && choices.length>1" class="quiet" @click="multiple=!multiple;selection=selection.slice(0,1)">切换{{multi?'单选':'多选'}}</button>
+
       <div class="options">
         <button v-for="(choice,i) in choices" :key="i" data-testid="choice" @click="choose(i)" :aria-pressed="selection.includes(i)">
           <span class="tick" :style="{borderRadius:multi?'4px':'50%'}"><Check v-if="selection.includes(i)" /></span>{{choice}}
@@ -171,21 +167,22 @@ function choose(index: number) {
     </template>
     <div v-if="choices.length || message.mode==='free'" class="controls">
       <button v-if="!expanded" class="quiet" data-testid="custom" @click="expanded=true">自定义回答</button>
-      <button v-if="choices.length" class="quiet" data-testid="none" @click="selection=[];none=true;expanded=true">以上都不是</button>
       <textarea v-if="expanded" v-model="custom" rows="2" maxlength="6000" placeholder="在这里回答或补充…" />
-      <button class="primary" data-testid="submit-choices" :disabled="!selection.length&&!custom.trim()&&!none" @click="submit">确认提交</button>
-      <button v-if="!message.source_ids" class="quiet" @click="emit('respond',{kind:'na'},'不适用')">不适用</button>
-      <button class="quiet" @click="emit('respond',{kind:'private'},'不方便透露')">不方便透露</button>
+      <button class="primary" data-testid="submit-choices" :disabled="!selection.length&&!custom.trim()" @click="submit">确认提交</button>
     </div>
-    <button v-if="groups.length" class="quiet" @click="emit('respond',{kind:'later'},'稍后处理')">稍后处理</button>
-    <button v-else class="quiet" data-testid="skip" @click="emit('respond',{kind:groups.length?'later':'skip'},groups.length?'稍后处理':'先跳过')">{{groups.length?'稍后处理':'先跳过'}}</button>
+    <button v-if="choices.length || message.mode==='free' || message.source_ids" class="quiet" data-testid="skip" @click="emit('respond',{kind:'skip'},'跳过')">跳过</button>
+    <button v-else-if="groups.length" class="quiet" @click="emit('respond',{kind:'later'},'稍后处理')">稍后处理</button>
   </div>
-  <button v-else-if="canResume" class="soft resume" data-testid="resume" @click="emit('resume')">
-    {{ stale ? '按最新资料继续' : '继续完善' }} <ChevronRight />
-  </button>
 </template>
 
 <style scoped>
+.choice-area{padding:10px 0}
+.choice-area .controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:12px}
+.choice-area .controls .primary{margin-left:auto}
+.choice-area textarea{order:-1;flex:0 0 100%}
+.choice-area .options{display:flex;flex-wrap:wrap;gap:8px}
+.choice-area .options button{background:white;border:1px solid var(--border,#deddea);border-radius:11px;padding:8px 12px}
+
 textarea {width:100%;border:1px solid #dcd7f5;border-radius:10px;padding:10px;font:inherit;resize:vertical}
 .controls{flex-wrap:wrap}
 

@@ -36,7 +36,6 @@ const welcome = computed(() => {
   return '我会查找公开资料，和你一起完善品牌档案。'
 })
 const partial = computed(() => !config.value?.model_ready || !config.value.poi_ready || !config.value.web_ready)
-const confirmed = computed(() => new Set(current.value?.facts.filter(f => f.status === 'confirmed').map(f => f.field)).size)
 const pending = computed(() => current.value?.facts.filter(f => f.status === 'pending').length ?? 0)
 const details = computed(() => {
   const cfg = config.value
@@ -93,6 +92,18 @@ async function openSession(id: string) {
   try { select(await api<Session>('/sessions/' + id)) }
   catch (e) { warning.value = errorText(e) }
   finally { loading.value = false }
+}
+async function removeSession(id:string, name:string) {
+  if(busy.value || !window.confirm('确定删除「'+name+'」及其对话和检索记录吗？删除后无法恢复。'))return
+  loading.value=true
+  try {
+    await api('/sessions/'+id,undefined,'DELETE')
+    if(current.value?.id===id) select()
+    history.value=history.value.filter(row=>row.id!==id)
+    pop.value='history'
+    notify('档案已删除')
+  }catch(e){pop.value='';warning.value=errorText(e)}
+  finally{loading.value=false}
 }
 async function showHistory() {
   loading.value = true
@@ -223,7 +234,7 @@ onMounted(async () => {
 
     <main v-else class="workspace" :class="{ showProfile: panel }">
       <button class="mobile-profile row" data-testid="mobile-profile" :aria-expanded="panel" @click="panel = !panel">
-        <BookOpen />品牌资料<span>已确认 {{ confirmed }}/9</span>
+        <BookOpen />品牌资料
         <span v-if="pending" class="pending">{{ pending }} 项待确认</span>
         <ChevronDown :class="{ flipped: panel }"/>
       </button>
@@ -235,12 +246,14 @@ onMounted(async () => {
 
     <Modal v-if="pop === 'history'" title="我的品牌档案" @close="pop = ''">
       <p v-if="!history.length" class="muted">还没有档案，输入品牌名称即可开始。</p>
-      <button v-for="item in history" :key="item.id" class="list-row row" @click="openSession(item.id)">
+      <div v-for="item in history" :key="item.id" class="row"><button class="list-row row" style="flex:1;min-width:0" @click="openSession(item.id)">
         <span class="initial">{{ item.name.slice(0, 1) }}</span>
         <div><strong>{{ item.name }}</strong><p class="muted">{{ localTime(item.updated_at) }}</p></div>
         <span :class="item.compatible ? 'ok' : 'muted'">{{ item.compatible ? '可提交' : '草稿' }}</span>
         <ChevronRight />
       </button>
+      <button class="ghost" style="color:#ac3745" :aria-label="'删除档案'+item.name" data-testid="delete-session" :disabled="busy" @click="removeSession(item.id,item.name)">删除</button>
+      </div>
       <template #footer><button class="primary" data-testid="new" @click="select()"><Plus />新建档案</button></template>
     </Modal>
 
@@ -250,9 +263,7 @@ onMounted(async () => {
         <div class="list-row row" v-for="item in details" :key="item.key">
           <div><strong>{{ item.label }}</strong><p class="muted">{{ item.name }}</p></div>
           <span :class="item.ready ? 'ok' : 'pending'">{{ item.ready ? '已配置' : '未配置' }}</span>
-          <span v-if="config" class="muted">{{ current?.usage[item.key] ?? 0 }} / {{ config.limits[item.key]+(current?.extra?.[item.key] || 0) }} 次</span>
         </div>
-        <p class="muted">次数按每份档案计算。达到上限后，仍可手动编辑和导出。</p>
         <p v-if="partial" class="note">部分服务尚未配置，请检查项目根目录的 .env 文件并重启服务。</p>
       </div>
     </Modal>
