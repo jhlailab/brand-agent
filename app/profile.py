@@ -251,8 +251,18 @@ def _check_claim(profile, field, value, scope, clause):
 def _evidence_user(profile, op, message, field, value, scope):
     quote = _quote(op, message)
     exact = value in quote
-    clause = _clause(message["text"], value if exact else quote)
-    if scope and scope not in quote:
+    question = message.get("question") or {}
+    picked = value if value == quote and value in message.get("selected", []) and not message.get("supplement") else None
+    clause = picked or _clause(message["text"], value if exact else quote)
+    # A card supplies the subject only for its own literal choices, never for a supplement.
+    contextual = (
+        picked and scope and scope == question.get("scope") and scope in question["text"]
+        and question.get("field") == field and question.get("atomic")
+        and not _DENIAL.search(question["text"].split("？")[0].split("?")[0])
+    )
+    if contextual:
+        clause = scope + "：" + picked
+    if scope and scope not in quote and not contextual:
         raise ValueError("请引用包含业务归属的原话")
     _check_claim(profile, field, value, scope, clause)
     if not exact and (_sensitive(field, value) or field in SINGLE):
@@ -417,7 +427,7 @@ def _bind_scopes(profile, new_ids, message):
         value, scope = fact["value"], fact["scope"]
         context = value
         if message and fact["source"] == "user" and value in message["text"]:
-            context = _clause(message["text"], value)
+            context = ev["quote"] if ev["quote"] in message.get("selected", []) else _clause(message["text"], value)
         matches = _products_in(value, products) or _products_in(context, products)
         if not matches:
             continue

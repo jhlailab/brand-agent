@@ -9,7 +9,9 @@ from .config import base_url, public_config, setting
 
 
 class ModelError(Exception):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 async def stream(messages, tools):
@@ -34,6 +36,7 @@ async def stream(messages, tools):
     content = ""
     usage = {}
     finish = None
+    done = False
     async with httpx.AsyncClient(timeout=float(setting("LLM_TIMEOUT", "50")), trust_env=False) as client:
         async with client.stream("POST", base + "/chat/completions", headers=headers, json=body) as resp:
             if resp.status_code != 200:
@@ -44,12 +47,13 @@ async def stream(messages, tools):
                     404: "请检查接口地址或模型名",
                     429: "请求过于频繁",
                 }.get(resp.status_code, "暂时不可用")
-                raise ModelError(f"模型服务{reason}（HTTP {resp.status_code}）。")
+                raise ModelError(f"模型服务{reason}（HTTP {resp.status_code}）。", resp.status_code)
             async for line in resp.aiter_lines():
                 if not line.startswith("data:"):
                     continue
                 payload = line[5:].strip()
                 if payload == "[DONE]":
+                    done = True
                     break
                 data = json.loads(payload)
                 if data.get("usage"):
@@ -72,8 +76,10 @@ async def stream(messages, tools):
                     content += chunk
                     if not calls:
                         yield "text", chunk
+    if finish is None and content.strip() and not calls and done:
+        finish = "stop"
     if finish not in ("stop", "tool_calls"):
-        raise ModelError("模型回复中断或超出单次长度。")
+        raise ModelError(f"响应未完成，结束标记 {finish or 'missing'}，工具数 {len(calls)}，正文长度 {len(content)}")
     reply = {"role": "assistant", "content": content or None}
     if calls:
         reply["tool_calls"] = list(calls.values())

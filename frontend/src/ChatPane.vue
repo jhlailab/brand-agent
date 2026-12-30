@@ -5,8 +5,9 @@ import {
 } from 'lucide-vue-next'
 import {
   stream, errorText, externalUrl, localTime, type Config, type Field, type Search, type Session,
-  type ReplyAction, type ReplyIntent,
+  type Message, type ReplyAction, type ReplyIntent,
 } from './api'
+import Modal from './Modal.vue'
 import ReplyActions from './ReplyActions.vue'
 import AddressCard from './AddressCard.vue'
 
@@ -26,6 +27,16 @@ const draft = ref('')
 const step = ref('')
 const answer = ref('')
 const busy = ref(false)
+const elapsed = ref(0)
+let clock: ReturnType<typeof setInterval> | undefined
+watch(busy, active => {
+  clearInterval(clock)
+  elapsed.value = 0
+  if (active) {
+    const start = Date.now()
+    clock = setInterval(() => { elapsed.value = Math.floor((Date.now() - start) / 1000) }, 1000)
+  }
+})
 const warning = ref('')
 const transcript = ref<HTMLElement>()
 const input = ref<HTMLTextAreaElement>()
@@ -71,7 +82,14 @@ watch(text, async () => {
   input.value.style.height = input.value.scrollHeight + 'px'
 })
 onMounted(showLatest)
-onBeforeUnmount(() => controller?.abort())
+onBeforeUnmount(() => {
+  clearInterval(clock)
+  controller?.abort()
+})
+function picked(m: Message) {
+  if (m.selected?.length) return m.selected
+  return m.reviewed?.map(f=>[f.scope,f.value].filter(Boolean).join(' · ')) || []
+}
 function respond(intent: ReplyIntent, label = '') {
   const message = latest.value
   if (!message) return
@@ -153,14 +171,19 @@ defineExpose({ start: () => send('', true) })
     <div ref="transcript" class="transcript scroll" @scroll="checkScroll">
       <div class="conversation">
         <template v-for="(message, index) in session.messages" :key="message.id">
-          <div v-if="index!==0 || message.role!=='user'" class="message" :class="message.role">
+          <div v-if="(index!==0 || message.role!=='user') && message.text!=='继续完善'" class="message" :class="message.role">
             <img v-if="message.role === 'assistant'" src="/mark.svg" alt="助手">
             <div class="message-content">
-              <p v-if="message.role === 'user'">{{ message.text }}</p>
+              <div v-if="message.role==='user' && picked(message).length" class="picked">
+                <small v-if="message.action==='reject'">已排除</small>
+                <span v-for="(item,n) in picked(message)" :key="n">{{message.action==='reject'?'×':'✓'}} {{item}}</span>
+                <p v-if="message.supplement">{{message.supplement}}</p>
+              </div>
+              <p v-else-if="message.role === 'user'">{{ message.text }}</p>
               <p v-else><template v-for="(chunk, i) in questionText(message).split(/(\*\*[^*\n]+\*\*)/g)" :key="i"><strong v-if="i % 2">{{ chunk.slice(2, -2) }}</strong><template v-else>{{ chunk }}</template></template></p>
               <AddressCard v-if="index===session.messages.length-1 && !busy && (message.mode==='address'||message.source_ids?.length)" :session="session" @update="emit('update',$event)" @respond="respond" />
               <ReplyActions v-if="message.role === 'assistant' && index === session.messages.length - 1 && !busy"
-                :key="message.id+session.revision" v-model:selection="selection" :session="session" :message="{...message,review:pending.length ? pending : undefined}" @respond="respond" /> />
+                @update="emit('update',$event)" :key="message.id+session.revision"  v-model:selection="selection" :session="session" :message="{...message,review:pending.length ? pending : undefined}" @respond="respond" />
             </div>
           </div>
           <div v-if="index === 0 && searchLog.length" class="searches">
@@ -177,7 +200,7 @@ defineExpose({ start: () => send('', true) })
           <img src="/mark.svg" alt="助手">
           <div class="message-content">
             <p v-if="answer" class="stream">{{ answer }}</p>
-            <p v-else class="step"><LoaderCircle class="spin" />{{ step }}</p>
+            <p v-else class="step"><LoaderCircle class="spin" />{{ step }} <small v-if="elapsed>=4">{{elapsed}} 秒</small></p>
           </div>
         </div>
       </div>
@@ -235,4 +258,11 @@ defineExpose({ start: () => send('', true) })
 </template>
 <style scoped>
 .pane-head{gap:6px;flex-wrap:wrap;height:auto;min-height:60px}
+</style>
+<style scoped>
+.picked{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
+.picked span{max-width:100%;overflow-wrap:anywhere;white-space:normal;line-height:1.55;border:1px solid #d5cdfa;border-radius:9px;padding:4px 10px;background:#faf9ff;color:#514498;font-size:14px}
+.picked p,.picked small{width:100%;text-align:left}
+.chat-bottom{border-top:1px solid #eeedf4}
+.message.user .message-content p{line-height:1.75}
 </style>

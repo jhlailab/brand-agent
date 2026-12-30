@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import Modal from './Modal.vue'
+import AddressCard from './AddressCard.vue'
 import { computed, ref } from 'vue'
 import { Check, ExternalLink, Globe2, MapPin, PencilLine, ShieldCheck } from 'lucide-vue-next'
 import {
@@ -8,6 +10,7 @@ import {
 const props = defineProps<{ message: Message; session: Session }>()
 const selection = defineModel<number[]>('selection', { required: true })
 const emit = defineEmits<{
+  update: [session: Session]
   respond: [intent: ReplyIntent, label?: string]
 }>()
 const partial = ref('')
@@ -16,11 +19,11 @@ const checked = ref<string[]>([])
 const multi = computed(() => props.message.mode==='multi')
 const custom = ref('')
 const expanded = ref(props.message.mode==='free')
-const editing = ref('')
+const editing = ref<Fact>()
 const corrected = ref('')
 
 function revise(f:Fact) {
-  editing.value=f.id
+  editing.value=f
   corrected.value=f.value
 }
 function exclusive(label:string) {
@@ -144,16 +147,26 @@ function choose(index: number) {
           @click="review('reject', [fact], '这项不正确')">不正确</button>
       </div>
     </div>
-    <div class="controls">
-      <button v-for="f in group.facts" :key="f.id" class="quiet" @click="revise(f)">修改{{labels[f.field]}} · {{f.value.slice(0,12)}}</button>
-      <button v-for="f in group.common" :key="'no'+f.id" class="quiet" @click="review('reject',[f],'这项不正确')">拒绝「{{ f.value.slice(0,12) }}」</button>
+    <div class="review-tools">
+      <button class="quiet" @click="revise(group.facts.find(f=>f.field==='company_address') || group.facts[0]!)">
+        <PencilLine /> 编辑
+      </button>
+      <button v-if="group.external" class="quiet" data-testid="review-reject"
+        @click="review('reject', group.facts, '不是这个品牌')">不是这个品牌</button>
     </div>
-    <form v-if="group.facts.some(f=>f.id===editing)" @submit.prevent="emit('respond',{kind:'edit',fact_ids:[editing]},corrected)">
-      <textarea v-model="corrected" rows="2" aria-label="修正内容" />
-      <button class="primary" :disabled="!corrected.trim()">修改后确认</button>
-    </form>
-    <button v-if="group.external" class="quiet reject" data-testid="review-reject"
-      @click="review('reject', group.facts, '不是这个品牌')">不是这个品牌</button>
+    <Modal v-if="editing && group.facts.some(f=>f.id===editing?.id)" title="编辑资料" @close="editing=undefined">
+      <div v-if="group.facts.length>1" class="field-tabs">
+        <button v-for="item in group.facts" :key="item.id" :class="item.id===editing.id ? 'soft' : 'quiet'"
+          :aria-pressed="item.id===editing.id" @click="revise(item)">{{labels[item.field]}}</button>
+      </div>
+      <AddressCard v-if="editing.field==='company_address'" :session="session" :original="editing.value"
+        @update="emit('update',$event)" @respond="(intent,label)=>emit('respond',intent,label)" />
+      <form v-else @submit.prevent="emit('respond',{kind:'edit',fact_ids:[editing.id]},corrected)">
+        <textarea v-model="corrected" rows="2" :aria-label="labels[editing.field]" />
+        <button class="primary" :disabled="!corrected.trim()">确认保存</button>
+      </form>
+      <button class="quiet" @click="review('reject',[editing],labels[editing.field]+'不正确')">移除此项</button>
+    </Modal>
   </section>
 
   <div v-if="canSkip" class="choice-area">
@@ -166,7 +179,7 @@ function choose(index: number) {
       </div>
     </template>
     <div v-if="choices.length || message.mode==='free'" class="controls">
-      <button v-if="!expanded" class="quiet" data-testid="custom" @click="expanded=true">自定义回答</button>
+      <button v-if="message.mode!=='free'" class="quiet" data-testid="custom" :aria-expanded="expanded" @click="expanded=!expanded">自定义回答</button>
       <textarea v-if="expanded" v-model="custom" rows="2" maxlength="6000" placeholder="在这里回答或补充…" />
       <button class="primary" data-testid="submit-choices" :disabled="!selection.length&&!custom.trim()" @click="submit">确认提交</button>
     </div>
@@ -176,13 +189,17 @@ function choose(index: number) {
 </template>
 
 <style scoped>
-.choice-area{padding:10px 0}
-.choice-area .controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:12px}
-.choice-area .controls .primary{margin-left:auto}
-.choice-area textarea{order:-1;flex:0 0 100%}
+.choice-area{padding:10px 0;display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:8px 14px}
+.choice-area>.controls{display:contents}
+.choice-area .options,.choice-area .controls textarea{grid-column:1/-1}
+.choice-area .controls button.primary{grid-column:3;grid-row:3}
+.choice-area>.quiet{justify-self:start;grid-row:3;grid-column:2}
+.choice-area .controls button.quiet{grid-row:3;grid-column:1}
+.choice-area .controls textarea{grid-row:2}
+.choice-area button{white-space:nowrap}
 .choice-area .options{display:flex;flex-wrap:wrap;gap:8px}
-.choice-area .options button{background:white;border:1px solid var(--border,#deddea);border-radius:11px;padding:8px 12px}
-
+.choice-area .options button{background:white;border:1px solid var(--border,#deddea);border-radius:11px;padding:8px 12px;white-space:normal}
+@media(max-width:520px){.choice-area{column-gap:5px}.choice-area button{font-size:12px;padding:4px}}
 textarea {width:100%;border:1px solid #dcd7f5;border-radius:10px;padding:10px;font:inherit;resize:vertical}
 .controls{flex-wrap:wrap}
 
@@ -235,7 +252,10 @@ textarea {width:100%;border:1px solid #dcd7f5;border-radius:10px;padding:10px;fo
 .quiet { color: var(--muted); font-size: 13px; min-height: 34px }
 .controls .quiet { padding-inline: 5px }
 .quiet:hover { color: var(--primary); background: var(--soft) }
-.reject { padding: 2px 6px; border-radius: 7px; margin: -7px 8px 8px }
+.review-tools,.field-tabs{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.review-tools{border-top:1px solid #edeaf9;padding:5px 14px;justify-content:space-between}
+.review-tools button{gap:5px}
+.field-tabs{margin-bottom:12px}
 .tools { margin-top: 7px; column-gap: 10px }
 .choice-area, .resume { margin-top: 13px }
 .options { margin-top: 5px }

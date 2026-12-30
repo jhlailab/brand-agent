@@ -45,6 +45,7 @@ export interface Message {
   revision?: number
   review?: string[]
   source_ids?: string[]
+  reviewed?: {scope?:string; value:string}[]
   selected?: string[]
   supplement?: string
   reply_to?:string

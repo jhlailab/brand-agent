@@ -24,12 +24,19 @@ const prompts: Record<Field, string> = {
   brand_positioning: '用一句话介绍你的品牌',
 }
 const editing=ref(false)
+const expanded = ref<Set<Field>>(new Set())
+function toggleField(key: Field) {
+  if (expanded.value.has(key)) expanded.value.delete(key)
+  else expanded.value.add(key)
+}
+watch(() => props.session.id, () => expanded.value.clear())
 const rows = computed(() => fields.map((field, i) => {
   const facts = props.session.facts.filter(fact => fact.field === field && fact.status === "confirmed")
   const confirmed = facts.some(f => f.status === 'confirmed')
   const noAddress = field === 'company_address' && props.session.no_address
   return {
     field, icon: icons[i], facts, confirmed, required: i < 5,
+    visible: editing.value || expanded.value.has(field) ? facts : facts.slice(0, 4),
     noAddress, empty: !facts.length && !noAddress,
     canAdd: !single.includes(field) || !confirmed,
     issue: props.session.export.missing_required.includes(field),
@@ -120,10 +127,11 @@ function submit() {
           <div class="field-label">
             <component :is="r.icon" />{{ labels[r.field] }}
           </div>
-          <div class="field-content">
-            <div v-for="f in r.facts" :key="f.id" class="fact">
+          <div class="field-content" :class="{ compact: !editing && r.facts.length>1 }">
+            <div v-for="(f,i) in r.visible" :key="f.id" class="fact">
+              <div v-if="!editing && f.scope && f.scope!==r.visible[i-1]?.scope" class="business">{{f.scope}}</div>
               <div class="fact-line">
-                <span v-if="!editing" class="preview-value"><span v-if="f.scope" class="scope">{{f.scope}}</span>{{f.value}}</span>
+                <span v-if="!editing" class="preview-value">{{f.value}}</span>
                 <button v-else class="fact-value" :aria-label="'编辑' + f.value" @click="open('edit', r.field, f)">
                   <span v-if="f.scope" class="scope">{{ f.scope }}</span>{{ f.value }}
                 </button>
@@ -140,6 +148,8 @@ function submit() {
               </div>
             </div>
 
+            <button v-if="!editing && r.facts.length>4" class="expand-field" :aria-expanded="expanded.has(r.field)"
+              @click="toggleField(r.field)">{{expanded.has(r.field)?'收起':'展开其余 '+(r.facts.length-4)+' 条'}}</button>
             <div v-if="editing && r.canAdd" class="field-add">
               <button data-testid="add" :aria-label="'添加' + labels[r.field]" :title="'添加' + labels[r.field]"
                 @click="open('edit', r.field)">
@@ -201,7 +211,16 @@ function submit() {
 </template>
 
 <style scoped>
-.preview-value{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.75;color:var(--text);min-width:0}
+.preview-value{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.75;color:var(--text);min-width:0;font-size:15px}
+.business{font-size:13px;font-weight:600;color:var(--primary);margin:7px 0 3px}
+.fact:first-child .business{margin-top:0}
+.profile .compact .fact+.fact{margin-top:0}
+.compact .fact-line{position:relative;padding-left:13px}
+.compact .fact-line:before{content:"";position:absolute;left:0;top:11px;width:5px;height:5px;border-radius:50%;background:#aca1ea}
+.expand-field{color:var(--primary);font-size:13px;margin:6px 0 0;padding:4px 0}
+.profile .field-content .fact-line{min-height:28px}
+.profile .field-content .fact{padding:3px 0}
+.profile .pane-head{min-height:62px}
 .pane-head .row{justify-content:space-between}
 .pane-head .soft{display:flex;align-items:center;gap:6px}
 .pane-head .soft svg{width:15px;height:15px}
