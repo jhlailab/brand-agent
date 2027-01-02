@@ -224,11 +224,19 @@ def patch(db, sid, args, user, seen):
     return s, list(dict.fromkeys(changed)), [r for r in outcomes if not r["saved"]], outcomes
 
 
-def card_text(body, question, initial=False):
-    """The card owns the question. Keep only a declarative acknowledgement."""
-    intro = public_content(body or "").strip()
-    if not intro or unverified(intro, initial) or "<" in intro or "tool_calls" in intro:
+def card_text(body, question, initial=False, *, response=""):
+    """Preserve a conversational reply separately from the one collection question."""
+    if not isinstance(response,str):
+        response=""
+    intro = public_content(response or body or "").strip()
+    if not intro or unverified(intro,initial) or "<" in intro or "tool_calls" in intro:
         return question
+    if response:
+        if intro in question:
+            return question
+        if question in intro:
+            intro=intro.split(question,1)[0].strip()
+        return (intro+"\n\n" if intro else "")+question
     # Split by sentence boundary, not by whether two paraphrases share words.
     statements = []
     for part in re.split(r"(?<=[。！？!?])|\n", intro):
@@ -373,9 +381,10 @@ def _finish(db, sid, reply):
                 if fact["id"] in shown
             ]
         if answer.get("mode"):
+            answer["card_question"]=answer["text"].splitlines()[-1]
             active = s.setdefault("open_questions", {})
             for mid, question in list(active.items()):
-                if question["text"] == answer["text"] or (
+                if question["text"] == answer["card_question"] or (
                     question.get("topic")
                     and question["topic"] == answer.get("topic")
                     and question.get("scope") == answer.get("scope")
@@ -386,6 +395,7 @@ def _finish(db, sid, reply):
                 k: answer.get(k)
                 for k in ("id", "field", "goal", "topic", "text", "scope", "revision", "edit_id")
             }
+            active[answer["id"]]["text"]=answer["card_question"]
         answers.finish(s, answer)
         s["messages"].append(answer)
     return view(s)
@@ -440,6 +450,10 @@ async def run(db, sid, user, initial):
         attempted = {}
         repair = False
         repaired = False
+        topic_open = False
+        merchant_asks = any(c in user["text"] for c in "？?")
+        responding = merchant_asks and not initial and not user.get("selected")
+        response = ""
         card = None
         for step in range(ceiling):
             left = ceiling - step
@@ -572,15 +586,14 @@ async def run(db, sid, user, initial):
                 # Plain answers are valid in chat. A collection request without a card gets
                 # at most one chance to return actionable choices, never an open text form.
                 active = not s.get("stopped") and not s.get("collection_complete")
-                merchant_asks = any(c in user["text"] for c in "？?")
                 collecting = (
                     initial
-                    or user.get("action") in ("select", "skip", "confirm", "address", "custom")
+                    or user.get("action") in ("select", "skip", "confirm", "address")
                     or ((state.get("open_questions") or user.get("question")) and not merchant_asks)
                     or changed_any
                 )
                 plain_request = (
-                    (collecting and any(c in text for c in "？?"))
+                    (collecting and not (topic_open or responding) and any(c in text for c in "？?"))
                     or (
                         not merchant_asks
                         and text.rstrip().endswith(("？", "?"))
@@ -588,6 +601,7 @@ async def run(db, sid, user, initial):
                     )
                     or (
                         collecting
+                        and not (topic_open or responding)
                         and any(
                             v in text
                             for v in (
@@ -654,10 +668,8 @@ async def run(db, sid, user, initial):
                 ],
             }
             calls = reply["tool_calls"]
-            if sent:
-                # A tool supersedes a draft. No arguments or discarded prose are part of the final answer.
-                yield "assistant.reset", {}
-                sent = ""
+            # Keep the streamed prefix until the final message is known. The final
+            # reconciliation resets only a genuinely replaced draft.
             messages.append(reply)
             trace_start = len(messages) - 1
             # Handle a combined write and follow-up only after the write succeeds.
@@ -690,15 +702,21 @@ async def run(db, sid, user, initial):
                             raise ValueError("写入未完成，请先核对真实工具结果")
                         ui = interactions.question(args, s)
                         text, options = ui.pop("text"), ui.pop("options")
-                        text = card_text(intro_text, text, initial)
+                        answer_body = args.get("response") or response or (intro_text if topic_open or responding else "")
+                        text = card_text(intro_text, text, initial, response=answer_body)
                         result = dict(displayed=True, question=text)
                     elif fn == "mark_topic":
                         with db.edit(sid, "topic") as s:
                             result = interactions.mark_topic(s, args.get("message_id"), args.get("status"))
+                            if result["result"]=="open":
+                                topic_open=True
+                                if intro_text:
+                                    response=intro_text
                             result["coverage"] = prompt.coverage(s)
                             if not s.get("stopped") and result["coverage"]["remaining"]:
                                 result["guidance"] = (
-                                    "先回应商家。仍有目标，结合当前意图自然接回并优先展示选项，跳过时换一个话题。"
+                                    "这次先完整回答用户，允许纯聊天，不用立刻出题。"
+                                    if topic_open else "尊重当下意图，承接刚才的业务回答，跳过时换题。"
                                 )
                     elif fn == "set_collection":
                         with db.edit(sid, "collection") as s:
@@ -800,7 +818,8 @@ async def run(db, sid, user, initial):
                                     text = "刚才的输入已保留，下一题暂时没能生成合适的选项。"
                             else:
                                 text, options = ui.pop("text"), ui.pop("options")
-                                text = card_text(intro_text, text, initial)
+                                answer_body = followup.get("response") or response or (intro_text if topic_open or responding else "")
+                                text = card_text(intro_text, text, initial, response=answer_body)
                         result = dict(
                             changed=fields,
                             errors=errors,
@@ -886,6 +905,8 @@ async def run(db, sid, user, initial):
             and not user.get("supplement")
         ):
             text = "刚才的修改已保存。"
+        if not text and response and not unverified(response, initial):
+            text=public_content(response)
         if not text:
             text = "这条回答已保留。刚才没能整理完，你接着说时我会先核对这条补充。"
             ui = {"interrupted": True}

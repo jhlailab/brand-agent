@@ -123,7 +123,7 @@ def merchant_text(text):
 
 def _assistant_text(m):
     text = merchant_text(m["text"])
-    if m.get("mode") and sum(text.count(q) for q in "？?") > 1:
+    if m.get("mode") and not m.get("card_question") and sum(text.count(q) for q in "？?") > 1:
         lines = text.splitlines()
         # Old histories may contain a complete draft paragraph before the actual card.
         if len(lines) > 1 and any(c in lines[-1] for c in "？?"):

@@ -178,28 +178,27 @@ function choose(index: number) {
         </button>
       </div>
     </template>
-    <div v-if="choices.length" class="controls">
-      <button v-if="!message.source_ids?.length" class="quiet" data-testid="custom" :aria-expanded="expanded" @click="expanded=!expanded">自定义回答</button>
-      <textarea v-if="expanded" v-model="custom" rows="2" maxlength="6000" placeholder="在这里回答或补充…" />
-      <button class="primary" data-testid="submit-choices" :disabled="!selection.length&&!custom.trim()" @click="submit">确认提交</button>
+    <textarea v-if="choices.length && expanded" v-model="custom" rows="2" maxlength="6000" placeholder="在这里回答或补充…" />
+    <div class="controls">
+      <button v-if="choices.length && !message.source_ids?.length" class="quiet" data-testid="custom" :aria-expanded="expanded" @click="expanded=!expanded">自定义回答</button>
+      <button v-if="message.source_ids?.length && !stale" class="quiet" @click="emit('respond',{kind:'none'},message.source_ids.length===1?'不是这家':'都不是这家')">
+        {{ message.source_ids.length === 1 ? '不是这家' : '都不是这家' }}
+      </button>
+      <button v-if="choices.length || message.source_ids || message.mode==='free'" class="quiet" data-testid="skip" @click="emit('respond',{kind:'skip'},'跳过')">跳过</button>
+      <button v-else-if="groups.length" class="quiet" @click="emit('respond',{kind:'later'},'稍后处理')">稍后处理</button>
+      <button v-if="choices.length" class="primary" data-testid="submit-choices" :disabled="!selection.length&&!custom.trim()" @click="submit">确认提交</button>
     </div>
-    <button v-if="message.source_ids?.length && !stale" class="quiet" @click="emit('respond',{kind:'none'},'都不是这家')">都不是这家</button>
-    <button v-if="choices.length || message.source_ids || message.mode==='free'" class="quiet" data-testid="skip" @click="emit('respond',{kind:'skip'},'跳过')">跳过</button>
-    <button v-else-if="groups.length" class="quiet" @click="emit('respond',{kind:'later'},'稍后处理')">稍后处理</button>
   </div>
 </template>
 
 <style scoped>
-.choice-area{padding:10px 0;display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:8px 14px}
-.choice-area>.controls{display:contents}
-.choice-area .options,.choice-area .controls textarea{grid-column:1/-1}
-.choice-area .controls button.primary{grid-column:3;grid-row:3}
-.choice-area>.quiet{justify-self:start;grid-row:3;grid-column:2}
-.choice-area .controls button.quiet{grid-row:3;grid-column:1}
-.choice-area .controls textarea{grid-row:2}
+.choice-area{padding:10px 0;display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+.choice-area .controls{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin:0}
+.choice-area .controls .primary{margin-inline-start:auto}
+.choice-area .controls .quiet{flex:0 0 auto}
 .choice-area button{white-space:nowrap}
 .choice-area .options{display:flex;flex-wrap:wrap;gap:8px}
-.choice-area .options button{background:white;border:1px solid var(--border,#deddea);border-radius:11px;padding:8px 12px;white-space:normal}
+.choice-area .options button{max-width:100%;overflow-wrap:anywhere;min-width:0;background:white;border:1px solid var(--border,#deddea);border-radius:11px;padding:8px 12px;white-space:normal}
 @media(max-width:520px){.choice-area{column-gap:5px}.choice-area button{font-size:12px;padding:4px}}
 textarea {width:100%;border:1px solid #dcd7f5;border-radius:10px;padding:10px;font:inherit;resize:vertical}
 .controls{flex-wrap:wrap}
